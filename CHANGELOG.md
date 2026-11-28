@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- `plinko::subtree`: Subtree-Cut Verifiable Index PIR prototype (`SmtHasher`, `Keccak256Smt`, `Blake3Smt`, `Blake3CompactSmt`, `TopCap`, `SubtreeTable`, `SparseBucketDelta`, `VerifiedSubtreeHintBuilder`, `SubtreeClient<B, H>`, `PLNKSMTV` checkpoints) with 1-query SMT membership/non-membership verification over `IndexPirClient`, `wasm32-unknown-unknown` support, `bench_subtree` CLI benchmark, and `docs/subtree_verifiable_pir.md` (`TASK-39`).
+
 ### Changed
 
 - Unified `plinko::db::derive_plinko_params` and `cost_estimate` on `plinko::protocol::default_block_size` (and even `c >= 2`, matching `ProtocolParams::new`, `plinko_hints`, and the client) and removed the separate second geometry from `cost_estimate` (`TASK-21`).

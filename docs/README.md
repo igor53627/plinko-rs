@@ -20,6 +20,7 @@ Entry point for everything under `docs/`. The repository root [`README.md`](../R
 | [`online_protocol.md`](online_protocol.md) | Query, decoy, query format, retry rule, query limit; deviations from the paper |
 | [`multilevel_pir.md`](multilevel_pir.md) | Experimental multi-level PIR prototype (`ePrint 2026/1273`), `PLNKMLH1` checkpoints, benchmarks, and WASM |
 | [`keyword_lookup.md`](keyword_lookup.md) | Private key-value lookup (`plinko::keyword`, 2-segment `KV-SCF`, `KeywordClient<B>`, `PLNKKEYW` checkpoints, `bench_keyword`) |
+| [`subtree_verifiable_pir.md`](subtree_verifiable_pir.md) | Subtree-Cut Verifiable Index PIR (`plinko::subtree`, 1-query SMT verification, `TopCap`, sparse deltas, `PLNKSMTV`, `bench_subtree`) |
 | [`constant_time_mode.md`](constant_time_mode.md) | TEE / constant-time HintInit |
 | [`update_strategy.md`](update_strategy.md) | Database versions, deltas, restart, cost, rule for a database that grows, what is not implemented |
 | [`verification.md`](verification.md) | Rocq, Kani, proptest entry points |

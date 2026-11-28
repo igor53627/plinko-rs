@@ -310,14 +310,43 @@ pub trait IndexPirClient {
     /// [`Self::commit_finish_batch`].
     fn plan_finish_values(plan: &Self::FinishPlan) -> &[Vec<u8>];
 
+    /// Returns the reconstructed bytes for the wire-queried index
+    /// (`Self::pending_queried_index(&pendings[idx])`) staged inside `plan`.
+    ///
+    /// Differs from [`Self::plan_finish_values`] when a backend answers a cached
+    /// requested index locally and issues an internal decoy query on the wire
+    /// (as [`crate::protocol::Client`] does); callers that cryptographically
+    /// verify answers must verify this slice against `pending_queried_index`
+    /// before calling [`Self::commit_finish_batch`].
+    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8];
+
     /// Commits a staged [`Self::FinishPlan`] produced by [`Self::plan_finish_batch`]
     /// and returns the reconstructed records in `pendings` order.
     fn commit_finish_batch(&mut self, plan: Self::FinishPlan) -> Vec<Vec<u8>>;
 
+    /// Sanitizes a backend error before exposing it to a verifying wrapper.
+    ///
+    /// Backends that attach unverified reconstructed bytes to an error (such
+    /// as [`MultiLevelError::BackupExhausted`] carrying `recovered: Some(...)`)
+    /// must strip those bytes here so a verifying wrapper never hands
+    /// unauthenticated bytes to its caller.
+    fn sanitize_unverified_error(err: Self::Error) -> Self::Error {
+        err
+    }
+
     /// Aborts a potentially-sent in-flight query, permanently retiring its hint.
+    ///
+    /// Implementations must return `Err` only for unknown or mismatched handles
+    /// without dropping a live reservation; any valid handle for this client
+    /// must release its in-flight reservation so subsequent checkpoints can
+    /// succeed.
     fn abort_index_query(&mut self, pending: Self::Pending) -> Result<(), Self::Error>;
 
     /// Cancels an unsent in-flight query without retiring its hint.
+    ///
+    /// Implementations must return `Err` only for unknown or mismatched handles
+    /// without dropping a live reservation; any valid handle for this client
+    /// must release its in-flight reservation.
     fn cancel_unsent_index_query(&mut self, pending: Self::Pending) -> Result<(), Self::Error>;
 
     /// Validates WAL hint identifiers before mutating state.
@@ -337,6 +366,15 @@ pub trait IndexPirClient {
         &self,
         deltas: &[(usize, Vec<u8>)],
     ) -> Result<Self::DeltaPlan, Self::Error>;
+
+    /// Owned variant of [`Self::prepare_index_deltas`] that lets backends
+    /// avoid cloning large dense delta buffers when staging a plan.
+    fn prepare_index_deltas_owned(
+        &self,
+        deltas: Vec<(usize, Vec<u8>)>,
+    ) -> Result<Self::DeltaPlan, Self::Error> {
+        self.prepare_index_deltas(&deltas)
+    }
 
     /// Commits a staged [`Self::DeltaPlan`] produced by [`Self::prepare_index_deltas`].
     fn commit_index_deltas(&mut self, plan: Self::DeltaPlan, threads: usize);
@@ -416,8 +454,22 @@ impl IndexPirClient for MultiLevelClient {
         plan.values()
     }
 
+    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8] {
+        &plan.values()[idx]
+    }
+
     fn commit_finish_batch(&mut self, plan: Self::FinishPlan) -> Vec<Vec<u8>> {
         MultiLevelClient::commit_finish_batch(self, plan)
+    }
+
+    fn sanitize_unverified_error(err: Self::Error) -> Self::Error {
+        match err {
+            MultiLevelError::BackupExhausted { level, .. } => MultiLevelError::BackupExhausted {
+                level,
+                recovered: None,
+            },
+            other => other,
+        }
     }
 
     fn abort_index_query(&mut self, pending: Self::Pending) -> Result<(), Self::Error> {
@@ -440,9 +492,16 @@ impl IndexPirClient for MultiLevelClient {
         &self,
         deltas: &[(usize, Vec<u8>)],
     ) -> Result<Self::DeltaPlan, Self::Error> {
+        self.prepare_index_deltas_owned(deltas.to_vec())
+    }
+
+    fn prepare_index_deltas_owned(
+        &self,
+        deltas: Vec<(usize, Vec<u8>)>,
+    ) -> Result<Self::DeltaPlan, Self::Error> {
         let n: usize = self.params().num_entries;
         let r: usize = self.params().record_size;
-        for (idx, delta) in deltas {
+        for (idx, delta) in &deltas {
             if *idx >= n {
                 return Err(MultiLevelError::IndexOutOfRange {
                     index: *idx,
@@ -456,7 +515,7 @@ impl IndexPirClient for MultiLevelClient {
                 });
             }
         }
-        Ok(deltas.to_vec())
+        Ok(deltas)
     }
 
     fn commit_index_deltas(&mut self, plan: Self::DeltaPlan, threads: usize) {
@@ -536,6 +595,10 @@ impl IndexPirClient for ProtocolClient {
 
     fn plan_finish_values(plan: &Self::FinishPlan) -> &[Vec<u8>] {
         plan.values()
+    }
+
+    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8] {
+        plan.queried_value(idx)
     }
 
     fn commit_finish_batch(&mut self, plan: Self::FinishPlan) -> Vec<Vec<u8>> {

@@ -1551,11 +1551,19 @@ impl MultiLevelHintBuilder {
         self.entries_processed = entry_end;
     }
 
-    /// Finalizes streaming `HintInit` and returns the initialized [`MultiLevelClient`].
+    /// Finalizes streaming `HintInit` with initial snapshot epoch `0` and
+    /// returns the initialized [`MultiLevelClient`].
     ///
     /// Fails with [`MultiLevelError::DatabaseLengthMismatch`] if fewer than
     /// [`Self::expected_bytes`] bytes were pushed.
     pub fn finish(self) -> Result<MultiLevelClient, MultiLevelError> {
+        self.finish_at_epoch(0)
+    }
+
+    /// Finishes streaming `HintInit` stamping `initial_epoch` as the client's
+    /// starting snapshot epoch so a fresh client initialized from a live
+    /// snapshot agrees with existing clients that reached that snapshot via deltas.
+    pub fn finish_at_epoch(self, initial_epoch: u64) -> Result<MultiLevelClient, MultiLevelError> {
         let actual: usize = self.bytes_fed();
         if actual != self.expected_bytes || !self.pending_buf.is_empty() {
             return Err(MultiLevelError::DatabaseLengthMismatch {
@@ -1572,7 +1580,7 @@ impl MultiLevelHintBuilder {
             params: self.params,
             levels,
             session_id: next_session_id(),
-            epoch: 0,
+            epoch: initial_epoch,
             next_query_id: 1,
             in_flight: HashMap::new(),
         })
