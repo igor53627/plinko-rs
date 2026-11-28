@@ -63,6 +63,11 @@ path = "src/bin/bench_keyword.rs"
 required-features = ["cli"]
 
 [[bin]]
+name = "bench_subtree"
+path = "src/bin/bench_subtree.rs"
+required-features = ["cli"]
+
+[[bin]]
 name = "bench_gpu_hints"
 path = "src/bin/bench_gpu_hints.rs"
 required-features = ["gpu", "cli"]
@@ -75,6 +80,11 @@ required-features = ["cli", "logging"]
 [[test]]
 name = "keyword_e2e_test"
 path = "tests/keyword_e2e_test.rs"
+required-features = ["cli", "logging"]
+
+[[test]]
+name = "subtree_e2e_test"
+path = "tests/subtree_e2e_test.rs"
 required-features = ["cli", "logging"]
 
 [dependencies]

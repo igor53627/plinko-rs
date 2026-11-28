@@ -34,6 +34,7 @@ pub mod multilevel;
 pub mod protocol;
 pub mod schema40;
 pub mod subsets;
+pub mod subtree;
 
 #[cfg(any(kani, test))]
 #[path = "kani_proofs.rs"]

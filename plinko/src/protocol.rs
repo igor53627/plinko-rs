@@ -649,6 +649,14 @@ impl ProtocolFinishPlan {
     pub(crate) fn values(&self) -> &[Vec<u8>] {
         &self.values
     }
+
+    /// Returns the reconstructed wire-queried record bytes for step `idx`
+    /// (which belongs to `prepared.queried_index()`, even when `prepared`
+    /// answered a cached `requested_index` via an internal decoy).
+    #[inline]
+    pub(crate) fn queried_value(&self, idx: usize) -> &[u8] {
+        &self.steps[idx].queried_entry
+    }
 }
 
 struct ProtocolFinishStep {

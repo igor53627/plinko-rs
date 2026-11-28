@@ -132,5 +132,11 @@ With the mainnet parameters of
   the signature in the record. The client checks the signature after `Recon`.
   A server that withholds deltas from a client can still answer from an old
   version, with records that the publisher signed before.
+- **Use Subtree-Cut Verifiable PIR (`plinko::subtree`)** when the records are
+  committed in a 256-bit Sparse Merkle Tree with a trusted root
+  ([subtree_verifiable_pir.md](subtree_verifiable_pir.md)). That optional layer
+  sits above `IndexPirClient`, packs each `D`-bit prefix subtree into one PIR
+  record, and verifies membership and non-membership against a public top-`D`
+  cap before committing hint promotion.
 - **Do not show the result of a check to the server**; see above.
 - **After a wrong record, run HintInit again** with a new master seed.
