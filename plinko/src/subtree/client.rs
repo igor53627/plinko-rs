@@ -768,12 +768,19 @@ impl<B: IndexPirClient, H: SmtHasher> SubtreeClient<B, H> {
     /// Verifies `update.to_state_epoch == trusted_state_epoch`, verifies that
     /// `update.from_backend_epoch == self.backend.epoch()` and that the planned
     /// post-update backend epoch (`self.backend.epoch() + !bucket_patches.is_empty()`)
-    /// equals `trusted_backend_epoch` (preventing omitted `bucket_patches` even
-    /// on mixed resident-plus-overflow bucket updates while allowing pure
-    /// overflow-only transitions), checks that applying `cap_updates` to
+    /// equals `trusted_backend_epoch` (preventing empty-vs-nonempty
+    /// `bucket_patches` from desynchronizing `backend_epoch` while allowing
+    /// pure overflow-only transitions), checks that applying `cap_updates` to
     /// [`TopCap`] produces `trusted_root` (and equals `update.new_root`),
     /// validates all sparse bucket patches and overflow transitions, and stages
     /// `IndexPirClient` deltas **before** mutating any state.
+    ///
+    /// Note that individual `bucket_patches` come from the untrusted server and
+    /// are not directly authenticated by `TopCap` at delta-apply time: omitting
+    /// or tampering a single bucket patch within a non-empty batch leaves
+    /// unchanged buckets valid and is detected on the first lookup touching an
+    /// affected hint (`SubtreeRootMismatch` or `MalformedBucket`, which poisons
+    /// the client).
     pub fn apply_epoch_update(
         &mut self,
         update: &SubtreeEpochUpdate,

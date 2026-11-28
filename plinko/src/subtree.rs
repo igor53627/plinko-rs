@@ -256,33 +256,16 @@ pub trait SmtHasher: Clone + Sync {
         fold_sorted_subtree(self, sorted_leaves, cut_depth)
     }
 
-    /// Returns a 32-byte domain-separated fingerprint identifying this hasher
-    /// and its options (leaf mode, key-derivation prefix, empty-node table,
-    /// and bucket folding rule).
+    /// Returns a 32-byte domain-separated fingerprint uniquely identifying this
+    /// hasher implementation and all of its configuration options (leaf hash
+    /// mode, derived-key prefix length, empty-node table, and bucket folding
+    /// rule).
     ///
     /// Stored in `PLNKSMTV` checkpoint headers so restoring with a different
-    /// hasher or mismatched options fails immediately.
-    fn hasher_id(&self) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"plinko-smt-hasher-id-v1");
-        h.update(&self.empty_node(0));
-        h.update(&self.empty_node(256));
-        let probe_k = [0xA5u8; 32];
-        let probe_v = [0x5Au8; 32];
-        let probe_leaf: [u8; 32] = self.hash_leaf(&probe_k, &probe_v);
-        h.update(&probe_leaf);
-        h.update(&self.fold_bucket_leaves(&[(probe_k, probe_leaf)], 8));
-        match self.derive_key(&probe_v) {
-            Some(dk) => {
-                h.update(&[1u8]);
-                h.update(&dk);
-            }
-            None => {
-                h.update(&[0u8]);
-            }
-        }
-        *h.finalize().as_bytes()
-    }
+    /// hasher or mismatched options fails immediately. Custom `SmtHasher`
+    /// implementations must include every configuration parameter in this
+    /// digest so distinct configurations cannot collide.
+    fn hasher_id(&self) -> [u8; 32];
 }
 
 fn builtin_hasher_id(

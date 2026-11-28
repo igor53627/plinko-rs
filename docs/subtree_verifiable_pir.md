@@ -194,17 +194,19 @@ If a bucket `p` receives more than `B` live keys (for example before a major
      requires an externally authenticated
      `(trusted_state_epoch, trusted_backend_epoch, trusted_root)` tuple,
      verifies `update.to_state_epoch == trusted_state_epoch` and that the
-     planned post-update backend epoch matches `trusted_backend_epoch` (preventing
-     omitted `bucket_patches` even on mixed resident-plus-overflow updates while
-     allowing pure overflow-only transitions), stages `TopCap` updates on a
-     clone, checks `computed_root == update.new_root == trusted_root`, enforces
+     planned post-update backend epoch matches `trusted_backend_epoch`
+     (preventing empty-vs-nonempty `bucket_patches` from desynchronizing
+     `backend_epoch` while allowing pure overflow-only transitions), stages
+     `TopCap` updates on a clone, checks
+     `computed_root == update.new_root == trusted_root`, enforces
      `MAX_SUBTREE_UPDATE_EXPANDED_BYTES` (256 MiB, matched by
      `SubtreeTable::apply_batch`), validates all sparse bucket patches and
      overflow ops, and stages `prepare_index_deltas_owned` before committing
      anything.
    - If a malicious server pairs valid `TopCap` updates (matching `trusted_root`)
-     with a tampered `SparseBucketDelta`, `TopCap` holds the true subtree root,
-     so the first lookup touching an affected hint reconstructs a corrupt
+     with a tampered `SparseBucketDelta` (or omits an individual bucket patch
+     inside a non-empty batch), `TopCap` holds the true subtree root, so the
+     first lookup touching an affected hint reconstructs a corrupt or stale
      bucket. The lookup then fails with `SubtreeRootMismatch`, or with
      `MalformedBucket` when the corrupt bucket fails structural decoding (for
      example, a slot count above `bucket_capacity`). Both errors poison the
