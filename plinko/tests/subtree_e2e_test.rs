@@ -224,7 +224,13 @@ fn subtree_over_plinko_hints_and_protocol_client_repeat_lookups_deltas_and_check
     }
 
     client
-        .apply_epoch_update(&update, table.state_epoch(), table.root(), 2)
+        .apply_epoch_update(
+            &update,
+            table.state_epoch(),
+            table.backend_epoch(),
+            table.root(),
+            2,
+        )
         .expect("client apply_epoch_update");
     assert_eq!(client.root(), table.root());
 
@@ -404,10 +410,106 @@ fn protocol_client_tampered_internal_decoy_is_detected_and_poisons_client() {
     assert!(
         matches!(
             err,
-            SubtreeClientError::SubtreeRootMismatch { .. }
-                | SubtreeClientError::Subtree(SubtreeError::MalformedBucket { .. })
+            SubtreeClientError::Subtree(SubtreeError::MalformedBucket { .. })
         ),
-        "tampered internal decoy must be detected, got: {err}"
+        "byte-2 tamper on StoredKey decoy must trigger structural rejection, got: {err}"
+    );
+    assert!(client.is_poisoned());
+    assert_eq!(client.queries_in_flight(), 0);
+}
+
+/// Separate tampered internal decoy E2E test that targets a nonempty decoy
+/// bucket and flips a value byte at offset `34` (`2 + 32`, preserving slot 0's
+/// key and bucket structure) so structural decoding succeeds and the failure
+/// MUST come from `SubtreeClientError::SubtreeRootMismatch`.
+#[test]
+fn protocol_client_tampered_internal_decoy_value_triggers_subtree_root_mismatch() {
+    let hasher = Blake3CompactSmt::new();
+    let spec = SubtreeTableSpec::new(5, 2, 16, SlotKeyMode::StoredKey, 0).expect("spec");
+
+    // Populate every single bucket (0..32) with at least 1 entry so ANY
+    // internal decoy bucket chosen by ProtocolClient is guaranteed nonempty.
+    let mut initial: Vec<([u8; 32], Vec<u8>)> = Vec::with_capacity(32);
+    for b in 0u8..32 {
+        let mut key = [0u8; 32];
+        key[0] = b << 3;
+        key[31] = b.wrapping_add(1);
+        initial.push((key, vec![0xA0u8.wrapping_add(b); 16]));
+    }
+    let (table, _) = SubtreeTable::build(spec.clone(), hasher.clone(), initial.clone()).unwrap();
+
+    let params = ProtocolParams::new(spec.num_buckets(), spec.record_size(), None, 16, None)
+        .expect("ProtocolParams");
+    let server = ProtocolServer::new(params.clone(), 0, table.database()).expect("server");
+    let proto =
+        ProtocolClient::offline_init(params, [0x6Bu8; 32], [0x7Cu8; 32], 0, table.database())
+            .expect("offline_init");
+    let mut client = SubtreeClient::new(
+        spec,
+        proto,
+        hasher,
+        table.top_cap().clone(),
+        0,
+        table.overflow().clone(),
+    )
+    .expect("SubtreeClient::new");
+
+    let mut rng = ChaCha20Rng::seed_from_u64(314159);
+    let target_key = initial[0].0;
+
+    // First lookup caches bucket 0 inside ProtocolClient.
+    let SubtreeLookupPlan::Query {
+        query: q1,
+        pending: mut p1,
+    } = client.prepare_lookup(&target_key, &mut rng).unwrap()
+    else {
+        panic!("expected query");
+    };
+    let r1 = server.answer(&q1.query).unwrap();
+    assert_eq!(
+        client
+            .finish_lookup(
+                &mut p1,
+                SubtreeLookupAnswer {
+                    table_epoch: 0,
+                    state_epoch: 0,
+                    answer: r1,
+                },
+                &mut rng,
+            )
+            .unwrap(),
+        Some(initial[0].1.clone())
+    );
+
+    // Second lookup hits ProtocolClient's internal cache for bucket 0 and
+    // issues an internal decoy for some bucket d != 0 (guaranteed nonempty).
+    // Flip slot 0's first value byte at offset 34 (2B header + 32B StoredKey):
+    // bucket decoding succeeds, so only the SMT root check can reject it.
+    let SubtreeLookupPlan::Query {
+        query: q2,
+        pending: mut p2,
+    } = client.prepare_lookup(&target_key, &mut rng).unwrap()
+    else {
+        panic!("expected query");
+    };
+    let mut r2 = server.answer(&q2.query).unwrap();
+    r2.parity_0[34] ^= 0x01;
+    r2.parity_1[34] ^= 0x01;
+
+    let err = client
+        .finish_lookup(
+            &mut p2,
+            SubtreeLookupAnswer {
+                table_epoch: 0,
+                state_epoch: 0,
+                answer: r2,
+            },
+            &mut rng,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SubtreeClientError::SubtreeRootMismatch { .. }),
+        "value-byte tamper on nonempty internal decoy must fail SubtreeRootMismatch, got: {err}"
     );
     assert!(client.is_poisoned());
     assert_eq!(client.queries_in_flight(), 0);

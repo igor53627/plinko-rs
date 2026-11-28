@@ -8,7 +8,7 @@
 use super::{
     compute_bucket_subtree_root, decode_and_validate_bucket, prefix_of, BucketEntry,
     OverflowKeysByBucket, OverflowOp, SlotKeyMode, SmtHasher, SubtreeEpochUpdate, SubtreeError,
-    SubtreeTableSpec, TopCap,
+    SubtreeTableSpec, TopCap, MAX_SUBTREE_UPDATE_EXPANDED_BYTES,
 };
 use crate::checked_io::{u32_at, u64_at, HashingReader, HashingWriter, TrailerError};
 use crate::keyword::{CachePolicy, IndexPirClient};
@@ -21,6 +21,36 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Extension of [`IndexPirClient`] exposing the wire-queried record inside a
+/// staged [`IndexPirClient::FinishPlan`].
+///
+/// Implemented for [`MultiLevelClient`] and [`crate::protocol::Client`]. Kept
+/// as a subtrait rather than a new required method on [`IndexPirClient`] so
+/// external [`IndexPirClient`] implementors remain source-compatible.
+pub trait VerifiableIndexPirClient: IndexPirClient {
+    /// Returns the reconstructed bytes for the wire-queried index
+    /// (`Self::pending_queried_index(&pendings[idx])`) staged inside `plan`.
+    ///
+    /// Differs from [`IndexPirClient::plan_finish_values`] when a backend
+    /// answers a cached requested index locally and issues an internal decoy
+    /// query on the wire (as [`crate::protocol::Client`] does); [`SubtreeClient`]
+    /// verifies this slice against `TopCap[pending_queried_index]` before
+    /// calling [`IndexPirClient::commit_finish_batch`].
+    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8];
+}
+
+impl VerifiableIndexPirClient for MultiLevelClient {
+    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8] {
+        &plan.values()[idx]
+    }
+}
+
+impl VerifiableIndexPirClient for ProtocolClient {
+    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8] {
+        plan.queried_value(idx)
+    }
+}
+
 /// Magic bytes prefixing a serialized [`SubtreeClient`] checkpoint.
 pub const SUBTREE_CHECKPOINT_MAGIC: [u8; 8] = *b"PLNKSMTV";
 
@@ -30,10 +60,6 @@ pub const SUBTREE_CHECKPOINT_VERSION: u32 = 1;
 /// Default maximum decoded byte budget accepted when loading a [`SubtreeClient`]
 /// checkpoint (`512 MiB`, matching [`MultiLevelClient::read_hints`]).
 pub const MAX_SUBTREE_CHECKPOINT_BYTES: usize = 512 * 1024 * 1024;
-
-/// Maximum total expanded dense delta bytes staged during a single
-/// [`SubtreeClient::apply_epoch_update`] call (`256 MiB`).
-pub const MAX_SUBTREE_UPDATE_EXPANDED_BYTES: usize = 256 * 1024 * 1024;
 
 static NEXT_SUBTREE_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -72,6 +98,13 @@ pub enum SubtreeClientError<E> {
         /// Client's current `state_epoch`.
         expected: u64,
         /// Received `state_epoch`.
+        got: u64,
+    },
+    /// Update `backend_epoch` does not match the client's current or expected backend epoch.
+    BackendEpochMismatch {
+        /// Expected PIR backend snapshot epoch.
+        expected: u64,
+        /// Observed or planned PIR backend snapshot epoch.
         got: u64,
     },
     /// Pending handle belongs to another [`SubtreeClient`] instance or reloaded session.
@@ -122,6 +155,9 @@ impl<E: fmt::Display> fmt::Display for SubtreeClientError<E> {
             }
             Self::StateEpochMismatch { expected, got } => {
                 write!(f, "state epoch mismatch: expected {expected}, got {got}")
+            }
+            Self::BackendEpochMismatch { expected, got } => {
+                write!(f, "backend epoch mismatch: expected {expected}, got {got}")
             }
             Self::SessionMismatch => {
                 write!(f, "pending lookup belongs to another SubtreeClient session")
@@ -385,7 +421,12 @@ impl<B: IndexPirClient, H: SmtHasher> SubtreeClient<B, H> {
         }
     }
 
-    /// Conservative lower bound on additional queries remaining.
+    /// Remaining backup-hint budget minus queries in flight.
+    ///
+    /// This count does not guarantee that [`Self::prepare_lookup`] can prepare
+    /// another query: `prepare_lookup` can still return `NoDecoyIndexAvailable`
+    /// (directly or via the backend) when every bucket index is cached or in
+    /// flight.
     #[inline]
     pub fn remaining_queries(&self) -> usize {
         self.backend.remaining_queries()
@@ -487,10 +528,11 @@ impl<B: IndexPirClient, H: SmtHasher> SubtreeClient<B, H> {
     /// - Errors before hint promotion (`TableEpochMismatch`, `StateEpochMismatch`,
     ///   `Backend`, `SessionMismatch`) leave `pending` intact so the caller can
     ///   retry transient failures against an up-to-date server or call
-    ///   [`Self::abort_lookup`]. If `Backend(err)` reports terminal backup-hint
+    ///   [`Self::abort_lookup`]. If `Backend(err)` reports backup-hint
     ///   exhaustion (such as `MultiLevelError::BackupExhausted` or
-    ///   `ProtocolError::QueryLimitReached`), retrying the same query will not
-    ///   succeed: call [`Self::abort_lookup`] and re-run `HintInit`.
+    ///   `ProtocolError::NoBackupHintsLeft`), a retry of the same query may
+    ///   fail again or succeed on a later random draw; call
+    ///   [`Self::abort_lookup`] and re-run `HintInit`.
     /// - Cryptographic verification failures (`SubtreeRootMismatch` or
     ///   `MalformedBucket`) consume and abort `pending` without promoting the
     ///   corrupt answer and mark the client poisoned.
@@ -499,7 +541,10 @@ impl<B: IndexPirClient, H: SmtHasher> SubtreeClient<B, H> {
         pending: &mut PendingSubtreeLookup<B>,
         answer: SubtreeLookupAnswer<B::Answer>,
         rng: &mut R,
-    ) -> Result<Option<Vec<u8>>, SubtreeClientError<B::Error>> {
+    ) -> Result<Option<Vec<u8>>, SubtreeClientError<B::Error>>
+    where
+        B: VerifiableIndexPirClient,
+    {
         if pending.session_id != self.session_id {
             return Err(SubtreeClientError::SessionMismatch);
         }
@@ -717,18 +762,23 @@ impl<B: IndexPirClient, H: SmtHasher> SubtreeClient<B, H> {
     }
 
     /// Atomically validates and applies a [`SubtreeEpochUpdate`] against an
-    /// externally authenticated `(trusted_state_epoch, trusted_root)` pair
-    /// (for example, from a signed block header or light client).
+    /// externally authenticated `(trusted_state_epoch, trusted_backend_epoch, trusted_root)`
+    /// tuple (for example, from a signed header or authenticated snapshot metadata).
     ///
     /// Verifies `update.to_state_epoch == trusted_state_epoch`, verifies that
-    /// applying `cap_updates` to [`TopCap`] produces `trusted_root` (and equals
-    /// `update.new_root`), validates all sparse bucket patches and overflow
-    /// transitions, and stages `IndexPirClient` deltas **before** mutating any
-    /// state.
+    /// `update.from_backend_epoch == self.backend.epoch()` and that the planned
+    /// post-update backend epoch (`self.backend.epoch() + !bucket_patches.is_empty()`)
+    /// equals `trusted_backend_epoch` (preventing omitted `bucket_patches` even
+    /// on mixed resident-plus-overflow bucket updates while allowing pure
+    /// overflow-only transitions), checks that applying `cap_updates` to
+    /// [`TopCap`] produces `trusted_root` (and equals `update.new_root`),
+    /// validates all sparse bucket patches and overflow transitions, and stages
+    /// `IndexPirClient` deltas **before** mutating any state.
     pub fn apply_epoch_update(
         &mut self,
         update: &SubtreeEpochUpdate,
         trusted_state_epoch: u64,
+        trusted_backend_epoch: u64,
         trusted_root: [u8; 32],
         threads: usize,
     ) -> Result<(), SubtreeClientError<B::Error>> {
@@ -760,6 +810,30 @@ impl<B: IndexPirClient, H: SmtHasher> SubtreeClient<B, H> {
             return Err(SubtreeClientError::InvalidEpochUpdate(
                 "to_state_epoch must be strictly greater than from_state_epoch",
             ));
+        }
+        let current_backend_epoch: u64 = self.backend.epoch();
+        if update.from_backend_epoch != current_backend_epoch {
+            return Err(SubtreeClientError::BackendEpochMismatch {
+                expected: current_backend_epoch,
+                got: update.from_backend_epoch,
+            });
+        }
+        if update.to_backend_epoch != trusted_backend_epoch {
+            return Err(SubtreeClientError::BackendEpochMismatch {
+                expected: trusted_backend_epoch,
+                got: update.to_backend_epoch,
+            });
+        }
+        let planned_backend_epoch: u64 = current_backend_epoch
+            .checked_add(u64::from(!update.bucket_patches.is_empty()))
+            .ok_or(SubtreeClientError::InvalidEpochUpdate(
+                "backend_epoch overflow",
+            ))?;
+        if planned_backend_epoch != trusted_backend_epoch {
+            return Err(SubtreeClientError::BackendEpochMismatch {
+                expected: trusted_backend_epoch,
+                got: planned_backend_epoch,
+            });
         }
 
         // 1. Validate TopCap updates on a staged clone and check both update.new_root and trusted_root.
@@ -975,8 +1049,8 @@ fn write_checkpoint_body<W: Write, H: SmtHasher, B: IndexPirClient>(
 
     // Header: magic (8) + version (4) + cut_depth (1) + key_mode (1) + cache_policy (1) + reserved (1)
     //       + bucket_capacity (4) + value_size (4) + table_epoch (8) + state_epoch (8)
-    //       + overflow_count (4) + backend_len (8) = 52 bytes
-    let mut header = [0u8; 52];
+    //       + overflow_count (4) + backend_len (8) + hasher_id (32) = 84 bytes
+    let mut header = [0u8; 84];
     header[0..8].copy_from_slice(&SUBTREE_CHECKPOINT_MAGIC);
     header[8..12].copy_from_slice(&SUBTREE_CHECKPOINT_VERSION.to_le_bytes());
     header[12] = client.spec.cut_depth;
@@ -1001,6 +1075,7 @@ fn write_checkpoint_body<W: Write, H: SmtHasher, B: IndexPirClient>(
     header[32..40].copy_from_slice(&client.state_epoch.to_le_bytes());
     header[40..44].copy_from_slice(&ov_count_u32.to_le_bytes());
     header[44..52].copy_from_slice(&backend_len_u64.to_le_bytes());
+    header[52..84].copy_from_slice(&client.hasher.hasher_id());
     hw.write_hashed(&header)?;
 
     for root in client.top_cap.subtree_roots() {
@@ -1035,7 +1110,7 @@ fn read_checkpoint_body<R: Read, H: SmtHasher, E>(
     max_bytes: usize,
 ) -> Result<DecodedCheckpoint<H>, SubtreeClientError<E>> {
     let mut hr = HashingReader::new(reader);
-    let mut header = [0u8; 52];
+    let mut header = [0u8; 84];
     hr.read_hashed(&mut header)?;
     if header[0..8] != SUBTREE_CHECKPOINT_MAGIC {
         return Err(SubtreeClientError::Checkpoint("invalid checkpoint magic"));
@@ -1044,6 +1119,12 @@ fn read_checkpoint_body<R: Read, H: SmtHasher, E>(
     if version != SUBTREE_CHECKPOINT_VERSION {
         return Err(SubtreeClientError::Checkpoint(
             "unsupported checkpoint version",
+        ));
+    }
+    let expected_hasher_id: [u8; 32] = hasher.hasher_id();
+    if header[52..84] != expected_hasher_id {
+        return Err(SubtreeClientError::Checkpoint(
+            "checkpoint hasher mismatch: supplied SmtHasher does not match checkpoint",
         ));
     }
     let cut_depth: u8 = header[12];
@@ -1492,7 +1573,13 @@ mod tests {
         let mut bad_root = table.root();
         bad_root[0] ^= 0xFF;
         assert!(matches!(
-            client.apply_epoch_update(&update, table.state_epoch(), bad_root, 1),
+            client.apply_epoch_update(
+                &update,
+                table.state_epoch(),
+                table.backend_epoch(),
+                bad_root,
+                1,
+            ),
             Err(SubtreeClientError::Subtree(
                 SubtreeError::RootMismatch { .. }
             ))
@@ -1501,7 +1588,13 @@ mod tests {
 
         // Reject forged to_state_epoch != trusted_state_epoch atomically.
         assert!(matches!(
-            client.apply_epoch_update(&update, table.state_epoch() + 1, table.root(), 1),
+            client.apply_epoch_update(
+                &update,
+                table.state_epoch() + 1,
+                table.backend_epoch(),
+                table.root(),
+                1,
+            ),
             Err(SubtreeClientError::StateEpochMismatch {
                 expected: 2,
                 got: 1,
@@ -1509,9 +1602,15 @@ mod tests {
         ));
         assert_eq!(client.state_epoch(), 0);
 
-        // Apply with true trusted_state_epoch and trusted_root.
+        // Apply with true trusted_state_epoch, trusted_backend_epoch, and trusted_root.
         client
-            .apply_epoch_update(&update, table.state_epoch(), table.root(), 1)
+            .apply_epoch_update(
+                &update,
+                table.state_epoch(),
+                table.backend_epoch(),
+                table.root(),
+                1,
+            )
             .unwrap();
         assert_eq!(client.state_epoch(), 1);
         assert_eq!(client.backend().epoch(), table.backend_epoch());
@@ -1883,7 +1982,13 @@ mod tests {
         bad_update.bucket_patches[0].runs[0].1[0] ^= 0x80;
 
         client
-            .apply_epoch_update(&bad_update, table.state_epoch(), table.root(), 1)
+            .apply_epoch_update(
+                &bad_update,
+                table.state_epoch(),
+                table.backend_epoch(),
+                table.root(),
+                1,
+            )
             .unwrap();
         // Cache for touched bucket must have been invalidated.
         let SubtreeLookupPlan::Query {
@@ -2133,8 +2238,17 @@ mod tests {
         let mut stripped = update.clone();
         stripped.bucket_patches.clear();
         assert!(matches!(
-            client.apply_epoch_update(&stripped, table.state_epoch(), table.root(), 1),
-            Err(SubtreeClientError::InvalidEpochUpdate(_))
+            client.apply_epoch_update(
+                &stripped,
+                table.state_epoch(),
+                table.backend_epoch(),
+                table.root(),
+                1,
+            ),
+            Err(SubtreeClientError::BackendEpochMismatch {
+                expected: 1,
+                got: 0,
+            })
         ));
         assert_eq!(client.state_epoch(), 0);
         assert_eq!(client.backend().epoch(), 0);
@@ -2152,5 +2266,218 @@ mod tests {
                 recovered: None
             }
         ));
+    }
+
+    #[test]
+    fn mixed_resident_and_overflow_update_rejects_stripped_patch_while_pure_overflow_succeeds() {
+        let hasher = Blake3CompactSmt::new();
+        // Small capacity B=1 so forcing two keys into bucket 0 puts one resident and one in overflow.
+        let spec = SubtreeTableSpec::new(8, 1, 16, SlotKeyMode::StoredKey, 0).unwrap();
+        let mut k_resident = [0u8; 32];
+        k_resident[31] = 1;
+        let mut k_overflow = [0u8; 32];
+        k_overflow[31] = 2;
+        assert_eq!(prefix_of(&k_resident, 8), 0);
+        assert_eq!(prefix_of(&k_overflow, 8), 0);
+
+        let (mut table, stats) = SubtreeTable::build(
+            spec.clone(),
+            hasher.clone(),
+            vec![(k_resident, vec![0x11; 16]), (k_overflow, vec![0x22; 16])],
+        )
+        .unwrap();
+        assert_eq!(stats.overflow_entries, 1);
+        assert!(table.overflow().contains_key(&k_overflow));
+
+        let params = MultiLevelParams::two_level(
+            spec.num_buckets(),
+            spec.record_size(),
+            4,
+            32,
+            BackendVariant::FlatB,
+        )
+        .unwrap();
+        let mut builder = VerifiedSubtreeHintBuilder::new(
+            spec.clone(),
+            params.clone(),
+            &[0x88u8; 32],
+            1,
+            hasher.clone(),
+            table.root(),
+            Some(table.snapshot_digest()),
+            table.state_epoch(),
+            table.backend_epoch(),
+            table.overflow().clone(),
+        )
+        .unwrap();
+        builder.push_bytes(table.database()).unwrap();
+        let mut client = builder.finish().unwrap();
+
+        // 1. Pure overflow-only update: backend_epoch does NOT advance, empty bucket_patches succeeds.
+        let ov_only = table
+            .apply_batch(&[SubtreeMutation::Upsert {
+                smt_key: k_overflow,
+                value: vec![0x23; 16],
+            }])
+            .unwrap();
+        assert!(ov_only.bucket_patches.is_empty());
+        assert_eq!(table.state_epoch(), 1);
+        assert_eq!(table.backend_epoch(), 0);
+        client
+            .apply_epoch_update(
+                &ov_only,
+                table.state_epoch(),
+                table.backend_epoch(),
+                table.root(),
+                1,
+            )
+            .unwrap();
+        assert_eq!(client.state_epoch(), 1);
+        assert_eq!(client.backend().epoch(), 0);
+
+        // 2. Mixed update touching BOTH resident and overflow entries in bucket 0:
+        //    backend_epoch advances to 1; stripping bucket_patches MUST be rejected!
+        let mixed = table
+            .apply_batch(&[
+                SubtreeMutation::Upsert {
+                    smt_key: k_resident,
+                    value: vec![0x12; 16],
+                },
+                SubtreeMutation::Upsert {
+                    smt_key: k_overflow,
+                    value: vec![0x24; 16],
+                },
+            ])
+            .unwrap();
+        assert_eq!(mixed.bucket_patches.len(), 1);
+        assert_eq!(table.state_epoch(), 2);
+        assert_eq!(table.backend_epoch(), 1);
+
+        let mut stripped_mixed = mixed.clone();
+        stripped_mixed.bucket_patches.clear();
+        assert!(matches!(
+            client.apply_epoch_update(
+                &stripped_mixed,
+                table.state_epoch(),
+                table.backend_epoch(),
+                table.root(),
+                1,
+            ),
+            Err(SubtreeClientError::BackendEpochMismatch {
+                expected: 1,
+                got: 0,
+            })
+        ));
+        assert_eq!(client.state_epoch(), 1);
+        assert_eq!(client.backend().epoch(), 0);
+
+        // Unmodified mixed update applies cleanly and serves both updated keys.
+        client
+            .apply_epoch_update(
+                &mixed,
+                table.state_epoch(),
+                table.backend_epoch(),
+                table.root(),
+                1,
+            )
+            .unwrap();
+        assert_eq!(client.state_epoch(), 2);
+        assert_eq!(client.backend().epoch(), 1);
+
+        let mut rng = ChaCha20Rng::seed_from_u64(4242);
+        for (k, expected) in [(k_resident, vec![0x12; 16]), (k_overflow, vec![0x24; 16])] {
+            let SubtreeLookupPlan::Query { query, mut pending } =
+                client.prepare_lookup(&k, &mut rng).unwrap()
+            else {
+                panic!("expected query");
+            };
+            let ans = MultiLevelServer::answer(
+                table.database(),
+                &params,
+                &query.query,
+                table.backend_epoch(),
+            )
+            .unwrap();
+            let got = client
+                .finish_lookup(
+                    &mut pending,
+                    SubtreeLookupAnswer {
+                        table_epoch: spec.table_epoch,
+                        state_epoch: table.state_epoch(),
+                        answer: ans,
+                    },
+                    &mut rng,
+                )
+                .unwrap();
+            assert_eq!(got, Some(expected));
+        }
+    }
+
+    #[test]
+    fn checkpoint_rejects_mismatched_hasher_type_and_options() {
+        let hasher = Keccak256Smt::with_derived_key_prefix(20);
+        let spec = SubtreeTableSpec::new(8, 4, 24, SlotKeyMode::DerivedKey, 0).unwrap();
+        let initial: Vec<_> = (0..32u64)
+            .map(|i| {
+                let mut val = vec![0u8; 24];
+                val[..8].copy_from_slice(&i.to_le_bytes());
+                let k = hasher.derive_key(&val).unwrap();
+                (k, val)
+            })
+            .collect();
+        let (table, _) = SubtreeTable::build(spec.clone(), hasher.clone(), initial).unwrap();
+        let params = MultiLevelParams::two_level(
+            spec.num_buckets(),
+            spec.record_size(),
+            4,
+            32,
+            BackendVariant::FlatB,
+        )
+        .unwrap();
+        let mut builder = VerifiedSubtreeHintBuilder::new(
+            spec,
+            params,
+            &[0x99u8; 32],
+            1,
+            hasher.clone(),
+            table.root(),
+            Some(table.snapshot_digest()),
+            table.state_epoch(),
+            table.backend_epoch(),
+            table.overflow().clone(),
+        )
+        .unwrap();
+        builder.push_bytes(table.database()).unwrap();
+        let client = builder.finish().unwrap();
+        let bytes = client.to_bytes().unwrap();
+
+        // Different hasher type (Blake3Smt) must be rejected before rebuilding TopCap.
+        assert!(matches!(
+            SubtreeClient::<MultiLevelClient, Blake3Smt>::from_bytes(
+                &bytes,
+                &[0x99u8; 32],
+                Blake3Smt::with_derived_key_prefix(20),
+            ),
+            Err(SubtreeClientError::Checkpoint(_))
+        ));
+
+        // Same hasher type with different derived-key prefix length must be rejected.
+        assert!(matches!(
+            SubtreeClient::<MultiLevelClient, Keccak256Smt>::from_bytes(
+                &bytes,
+                &[0x99u8; 32],
+                Keccak256Smt::with_derived_key_prefix(16),
+            ),
+            Err(SubtreeClientError::Checkpoint(_))
+        ));
+
+        // Matching hasher + options succeeds and preserves root.
+        let restored = SubtreeClient::<MultiLevelClient, Keccak256Smt>::from_bytes(
+            &bytes,
+            &[0x99u8; 32],
+            hasher,
+        )
+        .unwrap();
+        assert_eq!(restored.root(), table.root());
     }
 }

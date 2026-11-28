@@ -381,7 +381,13 @@ fn run_bench<H: SmtHasher>(args: &Args, hasher: H, hasher_label: &str) {
 
     let t_upd = Instant::now();
     client
-        .apply_epoch_update(&update, table.state_epoch(), table.root(), threads)
+        .apply_epoch_update(
+            &update,
+            table.state_epoch(),
+            table.backend_epoch(),
+            table.root(),
+            threads,
+        )
         .expect("apply_epoch_update");
     let upd_elapsed = t_upd.elapsed();
     assert_eq!(client.root(), table.root());

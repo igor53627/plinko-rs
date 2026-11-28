@@ -140,9 +140,11 @@ three implementations:
 
 1. **`Keccak256Smt` (uncompressed 256-level SMT):** `empty_node(256) = [0; 32]`,
    `empty_node(d) = keccak256(e(d+1) || e(d+1))`, `hash_node = keccak256(L || R)`.
-   Bit-identical to Ethereum/2D fixed-depth Keccak-256 Sparse Merkle Trees
-   (supports `LeafHashMode::ValueOnly` + `DerivedKey` on a 20-byte address
-   prefix).
+   Bit-identical to the repository-defined 2D fixed-depth Keccak-256 Sparse
+   Merkle Tree (supports `LeafHashMode::ValueOnly` + `DerivedKey` on a 20-byte
+   address prefix). Note: this is **not** Ethereum's Merkle Patricia Trie
+   (`stateRoot`), so an Ethereum execution block `stateRoot` is not a valid
+   input to root checks.
 2. **`Blake3Smt` (uncompressed 256-level SMT):** domain-separated BLAKE3
    (`"plinko-smt-node-v1"` / `"plinko-smt-leaf-v1"`).
 3. **`Blake3CompactSmt` (compressed radix-Merkle SMT):** `TopCap` above `D` is
@@ -181,23 +183,33 @@ If a bucket `p` receives more than `B` live keys (for example before a major
    `&mut PendingSubtreeLookup` (leaving `pending` intact on retryable
    epoch/backend errors), stages reconstruction via
    `IndexPirClient::plan_finish_batch`, and verifies
-   `plan_finish_queried_value` against `top_cap[queried_bucket]` (plus
-   `plan_finish_values` against `top_cap[pending.bucket_idx]` whenever a
-   backend such as `protocol::Client` answers a cached bucket via an internal
-   decoy) **before** calling `commit_finish_batch`. A corrupt answer or decoy
-   is never XORed into a promoted backup hint.
+   `VerifiableIndexPirClient::plan_finish_queried_value` against
+   `top_cap[queried_bucket]` (plus `plan_finish_values` against
+   `top_cap[pending.bucket_idx]` whenever a backend such as `protocol::Client`
+   answers a cached bucket via an internal decoy) **before** calling
+   `commit_finish_batch`. A corrupt answer or decoy is never XORed into a
+   promoted backup hint.
 2. **Delta verification:**
-   - `apply_epoch_update(update, trusted_state_epoch, trusted_root, threads)`
-     requires an externally authenticated `(trusted_state_epoch, trusted_root)`
-     pair, verifies `update.to_state_epoch == trusted_state_epoch`, stages
-     `TopCap` updates on a clone, checks
-     `computed_root == update.new_root == trusted_root`, validates all sparse
-     bucket patches and overflow ops, and stages `prepare_index_deltas` before
-     committing anything.
+   - `apply_epoch_update(update, trusted_state_epoch, trusted_backend_epoch, trusted_root, threads)`
+     requires an externally authenticated
+     `(trusted_state_epoch, trusted_backend_epoch, trusted_root)` tuple,
+     verifies `update.to_state_epoch == trusted_state_epoch` and that the
+     planned post-update backend epoch matches `trusted_backend_epoch` (preventing
+     omitted `bucket_patches` even on mixed resident-plus-overflow updates while
+     allowing pure overflow-only transitions), stages `TopCap` updates on a
+     clone, checks `computed_root == update.new_root == trusted_root`, enforces
+     `MAX_SUBTREE_UPDATE_EXPANDED_BYTES` (256 MiB, matched by
+     `SubtreeTable::apply_batch`), validates all sparse bucket patches and
+     overflow ops, and stages `prepare_index_deltas_owned` before committing
+     anything.
    - If a malicious server pairs valid `TopCap` updates (matching `trusted_root`)
      with a tampered `SparseBucketDelta`, `TopCap` holds the true subtree root,
      so the first lookup touching an affected hint reconstructs a corrupt
-     bucket and fails `SubtreeRootMismatch`.
+     bucket. The lookup then fails with `SubtreeRootMismatch`, or with
+     `MalformedBucket` when the corrupt bucket fails structural decoding (for
+     example, a slot count above `bucket_capacity`). Both errors poison the
+     client; callers should check `is_poisoned()` rather than match a single
+     error variant.
 3. **Poisoning and selective-failure leakage ([integrity.md](integrity.md#effect-of-a-wrong-answer)):**
    - On `SubtreeRootMismatch` or `MalformedBucket`, `finish_lookup` aborts the
      spent hint without promoting the record and sets `poisoned = true`,
@@ -216,8 +228,8 @@ If a bucket `p` receives more than `B` live keys (for example before a major
 
 `SubtreeClient::write_checkpoint` / `read_checkpoint_with_limit` persists:
 
-- 52-byte header (`PLNKSMTV`, version `1`, `SubtreeTableSpec`, `state_epoch`,
-  `cache_policy`, `overflow_count`, `backend_len`),
+- 84-byte header (`PLNKSMTV`, version `1`, `SubtreeTableSpec`, `state_epoch`,
+  `cache_policy`, `overflow_count`, `backend_len`, 32-byte `SmtHasher::hasher_id`),
 - `2^D` `TopCap` subtree roots (`2^D * 32` bytes),
 - `overflow` entries,
 - serialized backend state (`PLNKMLH1` or 1-level `protocol::Client` state;
@@ -274,7 +286,7 @@ Additional 1M reference point (`val = 117 B`, `DerivedKey`, `D = 16`, `compact-b
 | Property | `plinko::keyword` (`KV-SCF`) | `plinko::subtree` (`compact-b3`, `DerivedKey`) | `plinko::subtree` (`keccak256`, `DerivedKey`) |
 |---|---|---|---|
 | Queries / RTT | 2 queries / 1 RTT | **1 query** / 1 RTT | **1 query** / 1 RTT |
-| Cryptographic integrity | None (server trusted) | **Full SMT (membership + non-membership)** | **Full SMT (Ethereum/2D compatible)** |
+| Cryptographic integrity | None (server trusted) | **Full SMT (membership + non-membership)** | **Full 2D fixed-depth Keccak-256 SMT** |
 | `database.bin` | **42.4 MiB** | 74.1 MiB | 74.1 MiB |
 | Hint estimate + `TopCap` heap | **2.89 MiB** | 13.14 MiB (`9.14 hint est. + 4.0 TopCap`) | 13.14 MiB (`9.14 hint est. + 4.0 TopCap`) |
 | `HintInit` (32T) | **53.4 ms** | 98.8 ms (verified!) | 1.80 s (verified!) |

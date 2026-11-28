@@ -310,16 +310,6 @@ pub trait IndexPirClient {
     /// [`Self::commit_finish_batch`].
     fn plan_finish_values(plan: &Self::FinishPlan) -> &[Vec<u8>];
 
-    /// Returns the reconstructed bytes for the wire-queried index
-    /// (`Self::pending_queried_index(&pendings[idx])`) staged inside `plan`.
-    ///
-    /// Differs from [`Self::plan_finish_values`] when a backend answers a cached
-    /// requested index locally and issues an internal decoy query on the wire
-    /// (as [`crate::protocol::Client`] does); callers that cryptographically
-    /// verify answers must verify this slice against `pending_queried_index`
-    /// before calling [`Self::commit_finish_batch`].
-    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8];
-
     /// Commits a staged [`Self::FinishPlan`] produced by [`Self::plan_finish_batch`]
     /// and returns the reconstructed records in `pendings` order.
     fn commit_finish_batch(&mut self, plan: Self::FinishPlan) -> Vec<Vec<u8>>;
@@ -452,10 +442,6 @@ impl IndexPirClient for MultiLevelClient {
 
     fn plan_finish_values(plan: &Self::FinishPlan) -> &[Vec<u8>] {
         plan.values()
-    }
-
-    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8] {
-        &plan.values()[idx]
     }
 
     fn commit_finish_batch(&mut self, plan: Self::FinishPlan) -> Vec<Vec<u8>> {
@@ -595,10 +581,6 @@ impl IndexPirClient for ProtocolClient {
 
     fn plan_finish_values(plan: &Self::FinishPlan) -> &[Vec<u8>] {
         plan.values()
-    }
-
-    fn plan_finish_queried_value(plan: &Self::FinishPlan, idx: usize) -> &[u8] {
-        plan.queried_value(idx)
     }
 
     fn commit_finish_batch(&mut self, plan: Self::FinishPlan) -> Vec<Vec<u8>> {

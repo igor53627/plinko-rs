@@ -30,9 +30,20 @@ use tiny_keccak::{Hasher as _, Keccak};
 
 pub use client::{
     PendingSubtreeLookup, SubtreeClient, SubtreeClientError, SubtreeLookupAnswer,
-    SubtreeLookupPlan, SubtreeLookupQuery, MAX_SUBTREE_CHECKPOINT_BYTES, SUBTREE_CHECKPOINT_MAGIC,
-    SUBTREE_CHECKPOINT_VERSION,
+    SubtreeLookupPlan, SubtreeLookupQuery, VerifiableIndexPirClient, MAX_SUBTREE_CHECKPOINT_BYTES,
+    SUBTREE_CHECKPOINT_MAGIC, SUBTREE_CHECKPOINT_VERSION,
 };
+
+/// Maximum total expanded dense delta bytes permitted in a single
+/// [`SubtreeTable::apply_batch`] / [`SubtreeClient::apply_epoch_update`] call
+/// (`256 MiB`).
+///
+/// Enforced identically on the server (`apply_batch`) and the client
+/// (`apply_epoch_update`) so the server never commits an epoch update that
+/// clients would reject for exceeding the decode budget. Larger transitions
+/// must be split into smaller batches or served via a fresh authenticated
+/// snapshot.
+pub const MAX_SUBTREE_UPDATE_EXPANDED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Minimum supported SMT cut depth (`2^1 = 2` buckets).
 pub const MIN_CUT_DEPTH: u8 = 1;
@@ -244,6 +255,58 @@ pub trait SmtHasher: Clone + Sync {
     ) -> [u8; 32] {
         fold_sorted_subtree(self, sorted_leaves, cut_depth)
     }
+
+    /// Returns a 32-byte domain-separated fingerprint identifying this hasher
+    /// and its options (leaf mode, key-derivation prefix, empty-node table,
+    /// and bucket folding rule).
+    ///
+    /// Stored in `PLNKSMTV` checkpoint headers so restoring with a different
+    /// hasher or mismatched options fails immediately.
+    fn hasher_id(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"plinko-smt-hasher-id-v1");
+        h.update(&self.empty_node(0));
+        h.update(&self.empty_node(256));
+        let probe_k = [0xA5u8; 32];
+        let probe_v = [0x5Au8; 32];
+        let probe_leaf: [u8; 32] = self.hash_leaf(&probe_k, &probe_v);
+        h.update(&probe_leaf);
+        h.update(&self.fold_bucket_leaves(&[(probe_k, probe_leaf)], 8));
+        match self.derive_key(&probe_v) {
+            Some(dk) => {
+                h.update(&[1u8]);
+                h.update(&dk);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        *h.finalize().as_bytes()
+    }
+}
+
+fn builtin_hasher_id(
+    tag: &[u8],
+    leaf_mode: LeafHashMode,
+    derived_key_prefix_len: Option<usize>,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"plinko-smt-builtin-hasher-v1");
+    h.update(tag);
+    h.update(&[match leaf_mode {
+        LeafHashMode::ValueOnly => 0u8,
+        LeafHashMode::KeyAndValue => 1u8,
+    }]);
+    match derived_key_prefix_len {
+        Some(len) => {
+            h.update(&[1u8]);
+            h.update(&(len as u64).to_le_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    *h.finalize().as_bytes()
 }
 
 /// Controls whether a built-in [`SmtHasher`] hashes only `value` or `smt_key || value`
@@ -260,8 +323,11 @@ pub enum LeafHashMode {
 /// Fixed-depth 256-bit Keccak-256 Sparse Merkle Tree hasher.
 ///
 /// Uses `empty_node(256) = [0; 32]`, `empty_node(d) = keccak256(e(d+1) || e(d+1))`,
-/// and `hash_node(_, left, right) = keccak256(left || right)`, matching
-/// standard Ethereum/2D Keccak-256 SMT conventions.
+/// and `hash_node(_, left, right) = keccak256(left || right)`, matching the
+/// repository-defined 2D fixed-depth Keccak-256 SMT commitment.
+///
+/// Note: this is **not** Ethereum's Merkle Patricia Trie (`stateRoot`); an
+/// Ethereum execution block `stateRoot` is not a valid input to root checks.
 #[derive(Debug, Clone)]
 pub struct Keccak256Smt {
     empty_nodes: Box<[[u8; 32]; 257]>,
@@ -354,6 +420,14 @@ impl SmtHasher for Keccak256Smt {
         }
         Some(Self::hash_bytes(&value[..prefix_len]))
     }
+
+    fn hasher_id(&self) -> [u8; 32] {
+        builtin_hasher_id(
+            b"keccak256-smt",
+            self.leaf_mode,
+            self.derived_key_prefix_len,
+        )
+    }
 }
 
 /// Fixed-depth 256-bit domain-separated BLAKE3 Sparse Merkle Tree hasher.
@@ -441,6 +515,10 @@ impl SmtHasher for Blake3Smt {
             return None;
         }
         Some(Self::hash_bytes(&value[..prefix_len]))
+    }
+
+    fn hasher_id(&self) -> [u8; 32] {
+        builtin_hasher_id(b"blake3-smt", self.leaf_mode, self.derived_key_prefix_len)
     }
 }
 
@@ -591,6 +669,14 @@ impl SmtHasher for Blake3CompactSmt {
             return self.empty_nodes[cut_depth];
         }
         fold_compact_radix(sorted_leaves, cut_depth)
+    }
+
+    fn hasher_id(&self) -> [u8; 32] {
+        builtin_hasher_id(
+            b"blake3-compact-smt",
+            self.leaf_mode,
+            self.derived_key_prefix_len,
+        )
     }
 }
 
@@ -1273,6 +1359,11 @@ pub struct SubtreeEpochUpdate {
     pub from_state_epoch: u64,
     /// Resulting `state_epoch` (`> from_state_epoch`).
     pub to_state_epoch: u64,
+    /// Client's required starting PIR backend snapshot epoch.
+    pub from_backend_epoch: u64,
+    /// Resulting PIR backend snapshot epoch (`from_backend_epoch + 1` when
+    /// `bucket_patches` is non-empty, else `from_backend_epoch`).
+    pub to_backend_epoch: u64,
     /// New full 256-bit SMT root after applying `cap_updates`.
     pub new_root: [u8; 32],
     /// Updated `(bucket_idx, new_subtree_root)` entries for [`TopCap`].
@@ -1286,7 +1377,7 @@ pub struct SubtreeEpochUpdate {
 impl SubtreeEpochUpdate {
     /// Approximate serialized byte length of the full epoch update on the wire.
     pub fn wire_bytes(&self) -> usize {
-        // Header: 3*8 (epochs) + 32 (new_root) + counts (12) = 68 B
+        // Header: 5*8 (epochs) + 32 (new_root) + counts (12) = 84 B
         let cap_bytes: usize = self.cap_updates.len() * (4 + 32);
         let patch_bytes: usize = self.bucket_patches.iter().map(|p| p.wire_bytes()).sum();
         let overflow_bytes: usize = self
@@ -1297,7 +1388,7 @@ impl SubtreeEpochUpdate {
                 OverflowOp::Remove { .. } => 1 + 32,
             })
             .sum();
-        68 + cap_bytes + patch_bytes + overflow_bytes
+        84 + cap_bytes + patch_bytes + overflow_bytes
     }
 }
 
@@ -1592,37 +1683,68 @@ impl<H: SmtHasher> SubtreeTable<H> {
     /// Applies an atomic batch of upserts/deletes, advances `state_epoch` by 1,
     /// updates affected buckets and `TopCap`, and returns the minimal
     /// [`SubtreeEpochUpdate`] with sparse XOR patches.
+    ///
+    /// Enforces [`MAX_SUBTREE_UPDATE_EXPANDED_BYTES`] before mutating `self`
+    /// (matching [`SubtreeClient::apply_epoch_update`]) so the server never
+    /// commits an epoch whose live update clients would reject. Batches larger
+    /// than that budget must be split across epochs or served via a fresh
+    /// authenticated snapshot.
     pub fn apply_batch(
         &mut self,
         mutations: &[SubtreeMutation],
     ) -> Result<SubtreeEpochUpdate, SubtreeError> {
-        // Validate every mutation up front so `self` is never partially mutated on error.
+        let record_size: usize = self.spec.record_size();
+        // Validate every mutation and the expanded-delta budget up front so
+        // `self` is never partially mutated on error.
+        let mut distinct_buckets: std::collections::HashSet<usize> =
+            std::collections::HashSet::with_capacity(mutations.len().min(self.spec.num_buckets()));
         for m in mutations {
-            if let SubtreeMutation::Upsert { smt_key, value } = m {
-                if value.len() != self.spec.value_size {
-                    return Err(SubtreeError::ValueLengthMismatch {
-                        expected: self.spec.value_size,
-                        actual: value.len(),
-                    });
-                }
-                if self.spec.key_mode == SlotKeyMode::DerivedKey {
-                    let derived: [u8; 32] = self
-                        .hasher
-                        .derive_key(value)
-                        .ok_or(SubtreeError::DerivedKeyMismatch)?;
-                    if derived != *smt_key {
-                        return Err(SubtreeError::DerivedKeyMismatch);
+            match m {
+                SubtreeMutation::Upsert { smt_key, value } => {
+                    if value.len() != self.spec.value_size {
+                        return Err(SubtreeError::ValueLengthMismatch {
+                            expected: self.spec.value_size,
+                            actual: value.len(),
+                        });
                     }
+                    if self.spec.key_mode == SlotKeyMode::DerivedKey {
+                        let derived: [u8; 32] = self
+                            .hasher
+                            .derive_key(value)
+                            .ok_or(SubtreeError::DerivedKeyMismatch)?;
+                        if derived != *smt_key {
+                            return Err(SubtreeError::DerivedKeyMismatch);
+                        }
+                    }
+                    distinct_buckets.insert(prefix_of(smt_key, self.spec.cut_depth));
+                }
+                SubtreeMutation::Delete { smt_key } => {
+                    distinct_buckets.insert(prefix_of(smt_key, self.spec.cut_depth));
                 }
             }
+        }
+        let max_expanded_bytes: usize =
+            distinct_buckets
+                .len()
+                .checked_mul(record_size)
+                .ok_or(SubtreeError::InvalidDelta(
+                    "batch expanded bucket patches exceed MAX_SUBTREE_UPDATE_EXPANDED_BYTES",
+                ))?;
+        if max_expanded_bytes > MAX_SUBTREE_UPDATE_EXPANDED_BYTES {
+            return Err(SubtreeError::InvalidDelta(
+                "batch expanded bucket patches exceed MAX_SUBTREE_UPDATE_EXPANDED_BYTES",
+            ));
         }
 
         let from_state_epoch: u64 = self.state_epoch;
         let to_state_epoch: u64 = from_state_epoch
             .checked_add(1)
             .ok_or(SubtreeError::InvalidParams("state_epoch overflow"))?;
+        let from_backend_epoch: u64 = self.backend_epoch;
+        if !distinct_buckets.is_empty() && from_backend_epoch == u64::MAX {
+            return Err(SubtreeError::InvalidParams("backend_epoch overflow"));
+        }
 
-        let record_size: usize = self.spec.record_size();
         let slot_size: usize = self.spec.slot_size();
 
         // Snapshot original bytes of every touched bucket before mutating so we
@@ -1815,17 +1937,22 @@ impl<H: SmtHasher> SubtreeTable<H> {
 
         let new_root: [u8; 32] = self.top_cap.apply_updates(&cap_updates, &self.hasher)?;
         self.state_epoch = to_state_epoch;
-        if !bucket_patches.is_empty() {
-            self.backend_epoch = self
-                .backend_epoch
+        let to_backend_epoch: u64 = if !bucket_patches.is_empty() {
+            let next_be: u64 = from_backend_epoch
                 .checked_add(1)
                 .ok_or(SubtreeError::InvalidParams("backend_epoch overflow"))?;
-        }
+            self.backend_epoch = next_be;
+            next_be
+        } else {
+            from_backend_epoch
+        };
 
         Ok(SubtreeEpochUpdate {
             table_epoch: self.spec.table_epoch,
             from_state_epoch,
             to_state_epoch,
+            from_backend_epoch,
+            to_backend_epoch,
             new_root,
             cap_updates,
             bucket_patches,

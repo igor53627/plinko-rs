@@ -169,7 +169,13 @@ fn run_multilevel_subtree_smoke() -> Result<(), i32> {
     }
 
     client
-        .apply_epoch_update(&update, table.state_epoch(), table.root(), 1)
+        .apply_epoch_update(
+            &update,
+            table.state_epoch(),
+            table.backend_epoch(),
+            table.root(),
+            1,
+        )
         .map_err(|_| -21)?;
 
     for (k, expected) in [
