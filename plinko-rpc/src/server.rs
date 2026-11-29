@@ -195,55 +195,60 @@ impl PlinkoRpcServer {
                     format!("failed to encode answer: {err}").into_bytes(),
                 ),
             },
-            Err(QueryWindowError::InvalidQuery(msg)) => {
-                (StatusCode::BAD_REQUEST, headers, msg.into_bytes())
-            }
-            Err(QueryWindowError::AheadOfServer {
-                current_state_epoch,
-            }) => {
-                insert_u64_header(
-                    &mut headers,
-                    HEADER_CURRENT_STATE_EPOCH,
-                    current_state_epoch,
-                );
-                (
-                    StatusCode::CONFLICT,
-                    headers,
-                    b"requested state_epoch is ahead of server".to_vec(),
-                )
-            }
-            Err(
-                QueryWindowError::TableEpochMismatch {
-                    current_table_epoch,
-                    current_state_epoch,
-                }
-                | QueryWindowError::WindowExpired {
-                    current_table_epoch,
-                    current_state_epoch,
-                },
-            ) => {
-                insert_u64_header(
-                    &mut headers,
-                    HEADER_CURRENT_TABLE_EPOCH,
-                    current_table_epoch,
-                );
-                insert_u64_header(
-                    &mut headers,
-                    HEADER_CURRENT_STATE_EPOCH,
-                    current_state_epoch,
-                );
-                (
-                    StatusCode::GONE,
-                    headers,
-                    b"requested epoch is outside query window".to_vec(),
-                )
-            }
+            Err(err) => query_window_error_response(err, headers),
         }
     }
 
     fn get_table(&self, name: &str) -> Option<Arc<dyn ServedTable>> {
         let guard = self.tables.read().expect("server table registry poisoned");
         guard.get(name).cloned()
+    }
+}
+
+fn query_window_error_response(
+    err: QueryWindowError,
+    mut headers: HeaderMap,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    match err {
+        QueryWindowError::InvalidQuery(msg) => (StatusCode::BAD_REQUEST, headers, msg.into_bytes()),
+        QueryWindowError::AheadOfServer {
+            current_state_epoch,
+        } => {
+            insert_u64_header(
+                &mut headers,
+                HEADER_CURRENT_STATE_EPOCH,
+                current_state_epoch,
+            );
+            (
+                StatusCode::CONFLICT,
+                headers,
+                b"requested state_epoch is ahead of server".to_vec(),
+            )
+        }
+        QueryWindowError::TableEpochMismatch {
+            current_table_epoch,
+            current_state_epoch,
+        }
+        | QueryWindowError::WindowExpired {
+            current_table_epoch,
+            current_state_epoch,
+        } => {
+            insert_u64_header(
+                &mut headers,
+                HEADER_CURRENT_TABLE_EPOCH,
+                current_table_epoch,
+            );
+            insert_u64_header(
+                &mut headers,
+                HEADER_CURRENT_STATE_EPOCH,
+                current_state_epoch,
+            );
+            (
+                StatusCode::GONE,
+                headers,
+                b"requested epoch is outside query window".to_vec(),
+            )
+        }
     }
 }
 
@@ -406,54 +411,61 @@ async fn handle_deltas(
     };
 
     match res {
-        Ok((bytes, etag)) => {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static(CONTENT_TYPE_OCTET_STREAM),
-            );
-            let cache_val = if from_epoch < to_epoch {
-                if immutable_cache {
-                    CACHE_CONTROL_IMMUTABLE
-                } else {
-                    CACHE_CONTROL_BOUNDED
-                }
-            } else {
-                CACHE_CONTROL_NO_STORE
-            };
-            headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_val));
-            if let Some(etag_val) = etag {
-                if let Ok(etag_hv) = HeaderValue::from_str(&etag_val) {
-                    headers.insert(ETAG, etag_hv);
-                }
-            }
-            (StatusCode::OK, headers, bytes).into_response()
+        Ok((bytes, etag)) => delta_ok_response(bytes, etag, from_epoch < to_epoch, immutable_cache),
+        Err(err) => delta_lookup_error_response(err),
+    }
+}
+
+fn delta_ok_response(
+    bytes: Vec<u8>,
+    etag: Option<String>,
+    cacheable: bool,
+    immutable_cache: bool,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(CONTENT_TYPE_OCTET_STREAM),
+    );
+    let cache_val: &'static str = if cacheable {
+        if immutable_cache {
+            CACHE_CONTROL_IMMUTABLE
+        } else {
+            CACHE_CONTROL_BOUNDED
         }
-        Err(DeltaLookupError::InvalidRange) => (
+    } else {
+        CACHE_CONTROL_NO_STORE
+    };
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_val));
+    if let Some(etag_val) = etag {
+        if let Ok(etag_hv) = HeaderValue::from_str(&etag_val) {
+            headers.insert(ETAG, etag_hv);
+        }
+    }
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+fn delta_lookup_error_response(err: DeltaLookupError) -> Response {
+    let mut headers = no_store_headers();
+    let (status, body): (StatusCode, String) = match err {
+        DeltaLookupError::InvalidRange => (
             StatusCode::BAD_REQUEST,
-            no_store_headers(),
-            "invalid delta range: from > to",
-        )
-            .into_response(),
-        Err(DeltaLookupError::TooManyFrames) => (
+            "invalid delta range: from > to".to_owned(),
+        ),
+        DeltaLookupError::TooManyFrames => (
             StatusCode::BAD_REQUEST,
-            no_store_headers(),
-            "requested delta range exceeds MAX_WIRE_DELTA_STREAM_FRAMES",
-        )
-            .into_response(),
-        Err(DeltaLookupError::ResponseTooLarge { max_bytes }) => (
+            "requested delta range exceeds MAX_WIRE_DELTA_STREAM_FRAMES".to_owned(),
+        ),
+        DeltaLookupError::ResponseTooLarge { max_bytes } => (
             StatusCode::PAYLOAD_TOO_LARGE,
-            no_store_headers(),
             format!(
                 "requested delta range exceeds {max_bytes}-byte PSD1 limit; request smaller epoch ranges"
             ),
-        )
-            .into_response(),
-        Err(DeltaLookupError::TableEpochRetired {
+        ),
+        DeltaLookupError::TableEpochRetired {
             current_table_epoch,
             current_state_epoch,
-        }) => {
-            let mut headers = no_store_headers();
+        } => {
             insert_u64_header(
                 &mut headers,
                 HEADER_CURRENT_TABLE_EPOCH,
@@ -466,25 +478,17 @@ async fn handle_deltas(
             );
             (
                 StatusCode::GONE,
-                headers,
-                "requested table_epoch was retired by a rebuild",
+                "requested table_epoch was retired by a rebuild".to_owned(),
             )
-                .into_response()
         }
-        Err(
-            DeltaLookupError::TableEpochNotFound
-            | DeltaLookupError::NotYetAvailable { .. }
-            | DeltaLookupError::BoundaryNotFound,
-        ) => (
-            StatusCode::NOT_FOUND,
-            no_store_headers(),
-            "delta range not found",
-        )
-            .into_response(),
-        Err(DeltaLookupError::Evicted {
+        DeltaLookupError::TableEpochNotFound
+        | DeltaLookupError::NotYetAvailable { .. }
+        | DeltaLookupError::BoundaryNotFound => {
+            (StatusCode::NOT_FOUND, "delta range not found".to_owned())
+        }
+        DeltaLookupError::Evicted {
             oldest_delta_from_epoch,
-        }) => {
-            let mut headers = no_store_headers();
+        } => {
             insert_u64_header(
                 &mut headers,
                 HEADER_OLDEST_DELTA_EPOCH,
@@ -492,18 +496,15 @@ async fn handle_deltas(
             );
             (
                 StatusCode::GONE,
-                headers,
-                "requested delta range fell out of retention window",
+                "requested delta range fell out of retention window".to_owned(),
             )
-                .into_response()
         }
-        Err(DeltaLookupError::Wire(err)) => (
+        DeltaLookupError::Wire(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            no_store_headers(),
             format!("failed to encode delta stream: {err}"),
-        )
-            .into_response(),
-    }
+        ),
+    };
+    (status, headers, body).into_response()
 }
 
 async fn handle_query(

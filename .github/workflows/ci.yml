@@ -113,7 +113,9 @@ jobs:
         run: cargo clippy --manifest-path plinko/Cargo.toml -- -W clippy::all
 
       - name: Run clippy on plinko-rpc
-        run: cargo clippy --manifest-path plinko-rpc/Cargo.toml --all-targets -- -W clippy::all
+        run: |
+          cargo clippy --manifest-path plinko-rpc/Cargo.toml --lib -- -D warnings -D clippy::too_many_lines
+          cargo clippy --manifest-path plinko-rpc/Cargo.toml --all-targets -- -D warnings
 
   fmt:
     name: Format

@@ -22,6 +22,7 @@ Entry point for everything under `docs/`. The repository root [`README.md`](../R
 | [`keyword_lookup.md`](keyword_lookup.md) | Private key-value lookup (`plinko::keyword`, 2-segment `KV-SCF`, `KeywordClient<B>`, `PLNKKEYW` checkpoints, `bench_keyword`) |
 | [`subtree_verifiable_pir.md`](subtree_verifiable_pir.md) | Subtree-Cut Verifiable Index PIR (`plinko::subtree`, 1-query SMT verification, `TopCap`, sparse deltas, `PLNKSMTV`, `bench_subtree`) |
 | [`plinko_rpc.md`](plinko_rpc.md) | Chain-agnostic HTTP and RFC 9458 OHTTP transport (`plinko::subtree::wire`, excluded `plinko-rpc/` crate, routes, trust boundaries, selective-failure rules) |
+| [`plinko_rpc_tigerstyle.md`](plinko_rpc_tigerstyle.md) | TigerStyle profile, 70-line clippy gate, resource-limits table, and VOPR simulation guide for `plinko-rpc` |
 | [`constant_time_mode.md`](constant_time_mode.md) | TEE / constant-time HintInit |
 | [`update_strategy.md`](update_strategy.md) | Database versions, deltas, restart, cost, rule for a database that grows, what is not implemented |
 | [`verification.md`](verification.md) | Rocq, Kani, proptest entry points |
