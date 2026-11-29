@@ -13,7 +13,8 @@ pub mod store;
 
 pub use client::{
     ClientConfig, ClientError, OhttpKeySource, PlinkoRpcClient, QueryTransport,
-    TrustedMirrorAnchor, TrustedStateAnchor, MAX_OHTTP_KEYS_BYTES, MAX_OHTTP_RESPONSE_BYTES,
+    TrustedMirrorAnchor, TrustedStateAnchor, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_HINT_INIT_BYTES,
+    DEFAULT_READ_TIMEOUT, MAX_OHTTP_KEYS_BYTES, MAX_OHTTP_RESPONSE_BYTES,
 };
 pub use ohttp::{
     decapsulate_query_response, decode_and_sanitize_bhttp_request, encapsulate_query_request,
@@ -153,10 +154,8 @@ mod tests {
         let (status, headers, snap_bytes) =
             send_http(addr, "GET", "/pir/v1/tables/accounts/1/snapshots/0", vec![]).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            headers.get("cache-control").unwrap(),
-            "public, max-age=31536000, immutable"
-        );
+        assert_eq!(headers.get("cache-control").unwrap(), "public, max-age=300");
+        assert!(headers.get("etag").is_some());
         assert!(headers.get(HEADER_SNAPSHOT_DIGEST).is_some());
 
         let mut cursor: &[u8] = &snap_bytes;
@@ -249,14 +248,12 @@ mod tests {
         assert_eq!(status, StatusCode::GONE);
         assert_eq!(headers.get(HEADER_OLDEST_DELTA_EPOCH).unwrap(), "1");
 
-        // Delta range 1..4 succeeds with immutable caching and decodes to [u2, u3, u4].
+        // Delta range 1..4 succeeds with default bounded caching + ETag and decodes to [u2, u3, u4].
         let (status, headers, delta_bytes) =
             send_http(addr, "GET", "/pir/v1/tables/accounts/1/deltas/1..4", vec![]).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            headers.get("cache-control").unwrap(),
-            "public, max-age=31536000, immutable"
-        );
+        assert_eq!(headers.get("cache-control").unwrap(), "public, max-age=300");
+        assert!(headers.get("etag").is_some());
         let decoded_deltas = decode_delta_stream(&delta_bytes).unwrap();
         assert_eq!(decoded_deltas, vec![u2, u3, u4]);
         let _ = u1;
@@ -350,5 +347,145 @@ mod tests {
                 "unchanged page {p} must be shared via Arc"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn server_rejects_257th_table_and_preserves_manifest_for_256_tables() {
+        let server = PlinkoRpcServer::new();
+        for i in 0..plinko::subtree::wire::MAX_MANIFEST_TABLES {
+            let (table, params) = make_table(1, vec![]);
+            let handle =
+                TableHandle::new(format!("t{i}"), table, params, RetentionConfig::default())
+                    .unwrap();
+            server.register_table(handle).unwrap();
+        }
+        let (extra_table, extra_params) = make_table(1, vec![]);
+        let extra = TableHandle::new(
+            "t_extra",
+            extra_table,
+            extra_params,
+            RetentionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            server.register_table(extra).unwrap_err(),
+            StoreError::TooManyTables {
+                max_tables: plinko::subtree::wire::MAX_MANIFEST_TABLES
+            }
+        );
+
+        let addr = spawn_server(server).await;
+        let (status, _, body) = send_http(addr, "GET", "/pir/v1/manifest", vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        let manifest = RpcManifest::decode(&body).unwrap();
+        assert_eq!(
+            manifest.tables.len(),
+            plinko::subtree::wire::MAX_MANIFEST_TABLES
+        );
+    }
+
+    #[tokio::test]
+    async fn immutable_cache_headers_opt_in_and_delta_payload_too_large() {
+        let mut k0 = [0u8; 32];
+        k0[31] = 1;
+        let (table, params) = make_table(1, vec![(k0, vec![0x11; 24])]);
+        let handle = TableHandle::new("accounts", table, params, RetentionConfig::default())
+            .unwrap()
+            .with_max_delta_stream_bytes(300);
+        let server = PlinkoRpcServer::new().with_immutable_cache_headers(true);
+        server.register_table(handle.clone()).unwrap();
+
+        handle
+            .apply_batch(&[SubtreeMutation::Upsert {
+                smt_key: k0,
+                value: vec![0x22; 24],
+            }])
+            .unwrap();
+        handle
+            .apply_batch(&[SubtreeMutation::Upsert {
+                smt_key: k0,
+                value: vec![0x33; 24],
+            }])
+            .unwrap();
+
+        let addr = spawn_server(server).await;
+
+        // Opt-in immutable cache headers on snapshot and single-epoch in-budget delta.
+        let (status, headers, _) =
+            send_http(addr, "GET", "/pir/v1/tables/accounts/1/snapshots/2", vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("cache-control").unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(headers.get("etag").is_some());
+
+        let (status, headers, _) =
+            send_http(addr, "GET", "/pir/v1/tables/accounts/1/deltas/0..1", vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("cache-control").unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(headers.get("etag").is_some());
+
+        // Combined 0..2 range exceeds the 300-byte PSD1 cap -> 413 Payload Too Large (no-store).
+        let (status, headers, _) =
+            send_http(addr, "GET", "/pir/v1/tables/accounts/1/deltas/0..2", vec![]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    }
+
+    #[test]
+    fn apply_batch_is_atomic_when_snapshot_header_exceeds_limit() {
+        // Fill bucket 0 to capacity (4 entries) so a 5th key spills into overflow.
+        let mut entries = Vec::new();
+        for i in 0u8..4 {
+            let mut k = [0u8; 32];
+            k[31] = i + 1;
+            entries.push((k, vec![0x10 + i; 24]));
+        }
+        let (table, params) = make_table(1, entries);
+        let initial_root = table.root();
+        let initial_handle =
+            TableHandle::new("accounts", table, params, RetentionConfig::default()).unwrap();
+        let snap0 = initial_handle.snapshot(1, 0).unwrap();
+        // Set cap strictly above header-with-0-overflow but below header-with-1-overflow (+56 B).
+        let handle = initial_handle.with_max_snapshot_header_bytes(snap0.header.len() + 10);
+
+        let mut k_overflow = [0u8; 32];
+        k_overflow[31] = 99;
+        let err = handle
+            .apply_batch(&[SubtreeMutation::Upsert {
+                smt_key: k_overflow,
+                value: vec![0xFF; 24],
+            }])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Wire(plinko::subtree::wire::WireError::BudgetExceeded(_))
+        ));
+
+        // Live table, epoch, root, snapshot, and delta window must remain untouched at epoch 0.
+        assert_eq!(handle.state_epoch(), 0);
+        assert_eq!(handle.current_root(), initial_root);
+        assert_eq!(
+            handle.snapshot(1, 0).unwrap().snapshot_digest,
+            snap0.snapshot_digest
+        );
+        assert!(handle.snapshot(1, 1).is_none());
+
+        // An in-budget non-overflow update still succeeds cleanly after the rejected batch.
+        let mut k_other_bucket = [0u8; 32];
+        k_other_bucket[0] = 0x55;
+        let upd = handle
+            .apply_batch(&[SubtreeMutation::Upsert {
+                smt_key: k_other_bucket,
+                value: vec![0x77; 24],
+            }])
+            .unwrap();
+        assert_eq!(upd.from_state_epoch, 0);
+        assert_eq!(upd.to_state_epoch, 1);
+        assert_eq!(handle.state_epoch(), 1);
     }
 }

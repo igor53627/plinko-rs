@@ -15,7 +15,7 @@ use crate::ohttp::{
 use crate::store::{DeltaLookupError, QueryWindowError, ServedTable, SnapshotPayload, StoreError};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,7 +24,7 @@ use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use plinko::subtree::wire::{
     decode_subtree_query, encode_subtree_answer, validate_table_name, RpcManifest,
-    MAX_WIRE_QUERY_BYTES,
+    MAX_MANIFEST_TABLES, MAX_WIRE_QUERY_BYTES,
 };
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -41,6 +41,7 @@ pub const HEADER_CURRENT_TABLE_EPOCH: &str = "x-plinko-current-table-epoch";
 pub const HEADER_CURRENT_STATE_EPOCH: &str = "x-plinko-current-state-epoch";
 
 const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
+const CACHE_CONTROL_BOUNDED: &str = "public, max-age=300";
 const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const CACHE_CONTROL_OHTTP_KEYS: &str = "public, max-age=3600";
 const CACHE_CONTROL_NO_STORE: &str = "no-store";
@@ -50,10 +51,12 @@ const CACHE_CONTROL_NO_STORE: &str = "no-store";
 pub struct PlinkoRpcServer {
     tables: Arc<RwLock<BTreeMap<String, Arc<dyn ServedTable>>>>,
     ohttp: Option<OhttpGateway>,
+    immutable_cache_headers: bool,
 }
 
 impl PlinkoRpcServer {
-    /// Creates an empty [`PlinkoRpcServer`] with no registered tables and OHTTP disabled.
+    /// Creates an empty [`PlinkoRpcServer`] with no registered tables, OHTTP
+    /// disabled, and bounded (`public, max-age=300`) snapshot/delta caching.
     pub fn new() -> Self {
         Self::default()
     }
@@ -67,6 +70,19 @@ impl PlinkoRpcServer {
         self
     }
 
+    /// Enables or disables `Cache-Control: public, max-age=31536000, immutable`
+    /// on snapshot and non-empty delta responses.
+    ///
+    /// Defaults to `false` (`public, max-age=300` plus a strong `ETag`) because
+    /// an in-memory server that restarts can reuse `(table_epoch, state_epoch)`
+    /// with different bytes. Enable this only when `table_epoch` allocation is
+    /// durably monotonic across process restarts and deployments under the same
+    /// origin.
+    pub fn with_immutable_cache_headers(mut self, enabled: bool) -> Self {
+        self.immutable_cache_headers = enabled;
+        self
+    }
+
     /// Returns the attached [`OhttpGateway`], if configured.
     pub fn ohttp_gateway(&self) -> Option<&OhttpGateway> {
         self.ohttp.as_ref()
@@ -75,13 +91,19 @@ impl PlinkoRpcServer {
     /// Registers a [`ServedTable`] (such as a [`crate::TableHandle`]).
     ///
     /// Returns [`StoreError::DuplicateTable`] if a table with the same name is
-    /// already registered.
+    /// already registered, or [`StoreError::TooManyTables`] if registering this
+    /// table would exceed [`MAX_MANIFEST_TABLES`].
     pub fn register_table<T: ServedTable + 'static>(&self, table: T) -> Result<(), StoreError> {
         let name: String = table.name().to_owned();
         validate_table_name(&name)?;
         let mut guard = self.tables.write().expect("server table registry poisoned");
         if guard.contains_key(&name) {
             return Err(StoreError::DuplicateTable(name));
+        }
+        if guard.len() >= MAX_MANIFEST_TABLES {
+            return Err(StoreError::TooManyTables {
+                max_tables: MAX_MANIFEST_TABLES,
+            });
         }
         guard.insert(name, Arc::new(table));
         Ok(())
@@ -271,6 +293,7 @@ async fn handle_snapshot(
         )
             .into_response();
     }
+    let immutable_cache: bool = server.immutable_cache_headers;
     let lookup = tokio::task::spawn_blocking(move || {
         let table = server.get_table(&name)?;
         Some(table.snapshot(table_epoch, state_epoch))
@@ -302,16 +325,25 @@ async fn handle_snapshot(
 
     let total_len: usize = snap.header.len().saturating_add(snap.database_len);
     let digest_hex: String = encode_hex_32(&snap.snapshot_digest);
+    let mut etag_hasher = blake3::Hasher::new();
+    etag_hasher.update(&snap.header);
+    etag_hasher.update(&snap.snapshot_digest);
+    let etag_val: String = format!("\"{}\"", encode_hex_32(etag_hasher.finalize().as_bytes()));
+    let cache_control: &'static str = if immutable_cache {
+        CACHE_CONTROL_IMMUTABLE
+    } else {
+        CACHE_CONTROL_BOUNDED
+    };
 
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(CONTENT_TYPE_OCTET_STREAM),
     );
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static(CACHE_CONTROL_IMMUTABLE),
-    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Ok(etag_hv) = HeaderValue::from_str(&etag_val) {
+        headers.insert(ETAG, etag_hv);
+    }
     if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
         headers.insert(CONTENT_LENGTH, len_val);
     }
@@ -344,9 +376,17 @@ async fn handle_deltas(
             .into_response();
     };
 
+    let immutable_cache: bool = server.immutable_cache_headers;
     let lookup = tokio::task::spawn_blocking(move || {
         let table = server.get_table(&name)?;
-        Some(table.deltas_wire(table_epoch, from_epoch, to_epoch))
+        let res = table
+            .deltas_wire(table_epoch, from_epoch, to_epoch)
+            .map(|bytes| {
+                let etag: Option<String> = (from_epoch < to_epoch)
+                    .then(|| format!("\"{}\"", encode_hex_32(blake3::hash(&bytes).as_bytes())));
+                (bytes, etag)
+            });
+        Some(res)
     })
     .await;
 
@@ -366,18 +406,27 @@ async fn handle_deltas(
     };
 
     match res {
-        Ok(bytes) => {
+        Ok((bytes, etag)) => {
             let mut headers = HeaderMap::new();
             headers.insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static(CONTENT_TYPE_OCTET_STREAM),
             );
             let cache_val = if from_epoch < to_epoch {
-                CACHE_CONTROL_IMMUTABLE
+                if immutable_cache {
+                    CACHE_CONTROL_IMMUTABLE
+                } else {
+                    CACHE_CONTROL_BOUNDED
+                }
             } else {
                 CACHE_CONTROL_NO_STORE
             };
             headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_val));
+            if let Some(etag_val) = etag {
+                if let Ok(etag_hv) = HeaderValue::from_str(&etag_val) {
+                    headers.insert(ETAG, etag_hv);
+                }
+            }
             (StatusCode::OK, headers, bytes).into_response()
         }
         Err(DeltaLookupError::InvalidRange) => (
@@ -390,6 +439,14 @@ async fn handle_deltas(
             StatusCode::BAD_REQUEST,
             no_store_headers(),
             "requested delta range exceeds MAX_WIRE_DELTA_STREAM_FRAMES",
+        )
+            .into_response(),
+        Err(DeltaLookupError::ResponseTooLarge { max_bytes }) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            no_store_headers(),
+            format!(
+                "requested delta range exceeds {max_bytes}-byte PSD1 limit; request smaller epoch ranges"
+            ),
         )
             .into_response(),
         Err(DeltaLookupError::TableEpochRetired {

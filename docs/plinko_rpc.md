@@ -51,7 +51,7 @@ reject trailing bytes on slice decode.
 | `PSA1` | `SubtreeLookupAnswer<MultiLevelAnswer>` | `16 MiB` | `table_epoch`, `state_epoch`, embedded `MultiLevelAnswer` body |
 | `PSU1` | `SubtreeEpochUpdate` | `32 MiB` | Enforces `to_state_epoch > from_state_epoch`, `to_backend_epoch == from_backend_epoch + (!bucket_patches.is_empty())`, non-empty sorted non-overlapping sparse runs, `MAX_SUBTREE_UPDATE_EXPANDED_BYTES` |
 | `PSD1` | `Vec<SubtreeEpochUpdate>` | `64 MiB`, `<= 4096` frames | Ordered contiguous chain (`table_epoch`, `state_epoch`, `backend_epoch` contiguous) |
-| `PSS1` | `SubtreeSnapshotHeader` | `16 MiB` | Self-delimiting (`magic | ver | u32 payload_len | payload`) prepended directly before raw `database.bin`; strictly sorted canonical `overflow` keys |
+| `PSS1` | `SubtreeSnapshotHeader` | `16 MiB` | Self-delimiting (`magic`, `ver`, `u32 payload_len`, `payload`) prepended directly before raw `database.bin`; strictly sorted canonical `overflow` keys |
 | `PSM1` | `RpcManifest` | `1 MiB`, `<= 256` tables | Lists tables and OHTTP paths; intentionally omits any SMT root |
 
 ## HTTP and RFC 9458 OHTTP Routes
@@ -64,7 +64,8 @@ reject trailing bytes on slice decode.
 
 ### `GET /pir/v1/tables/{name}/{table_epoch}/snapshots/{state_epoch}`
 
-- Response: `200 OK`, `Content-Type: application/octet-stream`, `Cache-Control: public, max-age=31536000, immutable`, `X-Plinko-Snapshot-Digest: <64-hex>`.
+- Response: `200 OK`, `Content-Type: application/octet-stream`, strong `ETag`, `X-Plinko-Snapshot-Digest: <64-hex>`, and `Cache-Control: public, max-age=300` by default.
+- Operators who guarantee durably monotonic `table_epoch` allocation across restarts under the same origin may opt into `Cache-Control: public, max-age=31536000, immutable` via `PlinkoRpcServer::with_immutable_cache_headers(true)`.
 - Body: `PSS1` `SubtreeSnapshotHeader` immediately followed by raw `database.bin` bytes (`spec.database_bytes()`).
 - Server storage uses `256 KiB` copy-on-write pages (`SNAPSHOT_PAGE_SIZE`) so sparse updates copy only touched pages and unchanged pages remain shared across retained snapshots and concurrent downloads.
 - Misses (`404 Not Found`) always include `Cache-Control: no-store` so CDNs do not cache negative responses for unpublished epochs.
@@ -73,11 +74,12 @@ reject trailing bytes on slice decode.
 ### `GET /pir/v1/tables/{name}/{table_epoch}/deltas/{from}..{to}`
 
 - Response: `200 OK`, `Content-Type: application/octet-stream` (`PSD1`).
-- Caching: `Cache-Control: public, max-age=31536000, immutable` when `from < to`; `Cache-Control: no-store` when `from == to` or on any error response.
+- Caching: `Cache-Control: public, max-age=300` plus strong `ETag` when `from < to` (or `public, max-age=31536000, immutable` when `with_immutable_cache_headers(true)` is enabled); `Cache-Control: no-store` when `from == to` or on any error response.
 - Status codes:
   - `400 Bad Request`: invalid table name, malformed range, `from > to`, or range exceeding `MAX_WIRE_DELTA_STREAM_FRAMES`.
   - `404 Not Found`: unknown table, unpublished `table_epoch > current_table_epoch`, `to > latest_state_epoch`, or non-boundary epoch.
   - `410 Gone`: `from < oldest_delta_from_epoch` (with `X-Plinko-Oldest-Delta-Epoch`), or retired `table_epoch < current_table_epoch` (with `X-Plinko-Current-Table-Epoch` and `X-Plinko-Current-State-Epoch`). Clients must re-bootstrap from a fresh snapshot.
+  - `413 Payload Too Large`: encoded `PSD1` stream for the requested range exceeds the server's byte cap (default `MAX_WIRE_DELTA_STREAM_BYTES = 64 MiB`). Callers should split multi-transition ranges at committed epoch boundaries; if a single committed transition alone returns `413` (`sync_deltas` applies nothing), callers must bootstrap from a fresh authenticated snapshot at or after that transition.
 
 ### `POST /pir/v1/tables/{name}/query`
 
@@ -96,8 +98,8 @@ Enabled when `PlinkoRpcServer::with_ohttp(OhttpGateway)` is configured (returns 
 - `GET /pir/v1/ohttp-keys`: `200 OK`, `Content-Type: application/ohttp-keys`, `Cache-Control: public, max-age=3600`. Serves the RFC 9458 key configuration list (`X25519Sha256`, `HKDF-SHA256`, `AES-128-GCM` / `ChaCha20Poly1305`). Clients must authenticate the key configuration out-of-band via `OhttpKeySource::Pinned` or `OhttpKeySource::FetchFromPath { path, expected_blake3 }` so a malicious gateway cannot serve per-IP distinct keys to link relayed queries back to client IP addresses (RFC 9458 Section 6.5.2 key-consistency threat, in addition to MITM/relay key substitution). Mismatched digests fail closed with `OhttpError::KeyDigestMismatch` before any query is encapsulated or transmitted.
 - `POST /pir/v1/ohttp`: requires `Content-Type: message/ohttp-req` (`415 Unsupported Media Type` otherwise), body limit `MAX_OHTTP_REQUEST_BYTES` (`4 MiB + 64 KiB`), responds `200 OK` with `Content-Type: message/ohttp-res` and `Cache-Control: no-store`.
 - Inner RFC 9292 BHTTP rules:
-  - `PlinkoRpcClient` emits only `content-type: application/octet-stream` and a constant canonical `:authority` (`"plinko-rpc"`), omitting `User-Agent`, `Cookie`, `Authorization`, and request IDs.
-  - `OhttpGateway` parses the inner BHTTP message, strips every request header outside the strict allowlist (`content-type`), and dispatches only `POST /pir/v1/tables/{name}/query` (returning inner `405` for non-POST and inner `404` for any other route).
+  - `PlinkoRpcClient` requires an `https://` `relay_url` per RFC 9458 (plaintext loopback is permitted only via `ClientConfig::with_insecure_http_relay_for_tests(true)`), sends queries over a dedicated credential-free no-redirect HTTP client (so origin `Authorization` headers never leak to the relay and `307` redirects cannot resend a POST or downgrade TLS), and emits only `content-type: application/octet-stream` and a constant canonical `:authority` (`"plinko-rpc"`).
+  - `OhttpGateway` parses the inner BHTTP message, rejects any `Expect` header with an encapsulated `417 Expectation Failed` per RFC 9458 Section 5.1, strips every other request header outside the strict allowlist (`content-type`), and dispatches only `POST /pir/v1/tables/{name}/query` (returning inner `405` for non-POST and inner `404` for any other route).
 
 ## Trust Boundaries and Selective-Failure Rules
 

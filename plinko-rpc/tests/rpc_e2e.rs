@@ -5,27 +5,32 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::header::{ACCEPT, CONTENT_TYPE};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use plinko::multilevel::{BackendVariant, MultiLevelParams};
-use plinko::subtree::wire::{decode_subtree_answer, encode_subtree_answer};
+use plinko::multilevel::{BackendVariant, LevelBackend, LevelSpec, MultiLevelParams};
+use plinko::subtree::wire::{
+    decode_subtree_answer, encode_delta_stream, encode_subtree_answer, SubtreeSnapshotHeader,
+    WireError,
+};
 use plinko::subtree::{
-    Blake3CompactSmt, SlotKeyMode, SubtreeMutation, SubtreeTable, SubtreeTableSpec,
+    Blake3CompactSmt, SlotKeyMode, SmtHasher, SubtreeMutation, SubtreeTable, SubtreeTableSpec,
 };
 use plinko_rpc::{
     ClientConfig, ClientError, OhttpError, OhttpGateway, OhttpKeySource, PlinkoRpcClient,
     PlinkoRpcServer, QueryTransport, RetentionConfig, TableHandle, TrustedMirrorAnchor,
-    TrustedStateAnchor, MEDIA_TYPE_OHTTP_REQ, MEDIA_TYPE_OHTTP_RES, PATH_OHTTP_GATEWAY,
-    PATH_OHTTP_KEYS,
+    TrustedStateAnchor, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_HINT_INIT_BYTES, DEFAULT_READ_TIMEOUT,
+    MEDIA_TYPE_OHTTP_REQ, MEDIA_TYPE_OHTTP_RES, PATH_OHTTP_GATEWAY, PATH_OHTTP_KEYS,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 async fn spawn_router(router: Router) -> SocketAddr {
@@ -153,11 +158,10 @@ async fn ohttp_and_direct_e2e_bootstrap_query_window_deltas_and_eviction() {
     let relay_url = format!("http://{relay_addr}/relay");
 
     // 1. Pinned-key OHTTP client fetches manifest and bootstraps via streaming snapshot.
-    let ohttp_client = PlinkoRpcClient::new(ClientConfig::with_pinned_ohttp(
-        &origin_url,
-        &relay_url,
-        pinned_keys,
-    ))
+    let ohttp_client = PlinkoRpcClient::new(
+        ClientConfig::with_pinned_ohttp(&origin_url, &relay_url, pinned_keys)
+            .with_insecure_http_relay_for_tests(true),
+    )
     .unwrap();
     let manifest = ohttp_client.fetch_manifest().await.unwrap();
     assert_eq!(manifest.ohttp_keys_path, PATH_OHTTP_KEYS);
@@ -361,6 +365,10 @@ async fn ohttp_and_direct_e2e_bootstrap_query_window_deltas_and_eviction() {
             },
         },
         http_client: None,
+        connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+        read_timeout: Some(DEFAULT_READ_TIMEOUT),
+        max_hint_init_bytes: DEFAULT_MAX_HINT_INIT_BYTES,
+        allow_insecure_http_relay_for_tests: true,
     })
     .unwrap();
     let relay_before = relayed_requests.load(Ordering::SeqCst);
@@ -385,6 +393,10 @@ async fn ohttp_and_direct_e2e_bootstrap_query_window_deltas_and_eviction() {
             },
         },
         http_client: None,
+        connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+        read_timeout: Some(DEFAULT_READ_TIMEOUT),
+        max_hint_init_bytes: DEFAULT_MAX_HINT_INIT_BYTES,
+        allow_insecure_http_relay_for_tests: true,
     })
     .unwrap();
     assert_eq!(
@@ -670,4 +682,562 @@ async fn ohttp_disabled_returns_404_and_wrong_media_type_returns_415() {
         .unwrap();
     assert_eq!(r_415.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(r_415.headers().get("cache-control").unwrap(), "no-store");
+}
+
+#[tokio::test]
+async fn ohttp_relay_requires_https_and_never_receives_origin_authorization_header() {
+    let mut k0 = [0u8; 32];
+    k0[31] = 1;
+    let (table, params) = make_table(1, vec![(k0, vec![0x55; 24])]);
+    let root0 = table.root();
+    let digest0 = table.snapshot_digest();
+    let handle = TableHandle::new("accounts", table, params, RetentionConfig::default()).unwrap();
+    let gateway = OhttpGateway::derive(11, &[0xCDu8; 32]).unwrap();
+    let pinned_keys = gateway.encoded_key_configs().to_vec();
+    let server = PlinkoRpcServer::new().with_ohttp(gateway);
+    server.register_table(handle.clone()).unwrap();
+
+    // Reject plaintext http:// relay by default, even on loopback.
+    assert!(matches!(
+        PlinkoRpcClient::new(ClientConfig::with_pinned_ohttp(
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9/relay",
+            pinned_keys.clone(),
+        )),
+        Err(ClientError::Ohttp(OhttpError::InvalidMessage(_)))
+    ));
+    // Reject non-loopback http:// relay EVEN with test opt-in enabled.
+    assert!(matches!(
+        PlinkoRpcClient::new(
+            ClientConfig::with_pinned_ohttp(
+                "https://origin.example",
+                "http://relay.example/relay",
+                pinned_keys.clone(),
+            )
+            .with_insecure_http_relay_for_tests(true),
+        ),
+        Err(ClientError::Ohttp(OhttpError::InvalidMessage(_)))
+    ));
+    // Accept https:// relay URL without test opt-in.
+    assert!(PlinkoRpcClient::new(ClientConfig::with_pinned_ohttp(
+        "https://origin.example",
+        "https://relay.example/relay",
+        pinned_keys.clone(),
+    ))
+    .is_ok());
+
+    // Origin requires Authorization header on GET /manifest and GET /snapshots;
+    // relay verifies Authorization header is NEVER sent on outer OHTTP POST.
+    let origin_saw_auth = Arc::new(AtomicBool::new(false));
+    let relay_saw_auth = Arc::new(AtomicBool::new(false));
+    let inner_router = server.router();
+    let origin_auth_flag = Arc::clone(&origin_saw_auth);
+    let auth_origin =
+        Router::new().fallback(move |headers: HeaderMap, req: axum::extract::Request| {
+            let router = inner_router.clone();
+            let saw_auth = Arc::clone(&origin_auth_flag);
+            async move {
+                if req.uri().path() != PATH_OHTTP_GATEWAY {
+                    assert_eq!(
+                        headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                        Some("Bearer origin-secret")
+                    );
+                    saw_auth.store(true, Ordering::SeqCst);
+                }
+                use tower::ServiceExt as _;
+                router.oneshot(req).await.unwrap()
+            }
+        });
+    let origin_addr = spawn_router(auth_origin).await;
+    let origin_url = format!("http://{origin_addr}");
+
+    let gw_url = format!("{origin_url}{PATH_OHTTP_GATEWAY}");
+    let relay_auth_flag = Arc::clone(&relay_saw_auth);
+    let relay_router = Router::new().route(
+        "/relay",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let gw_url = gw_url.clone();
+            let relay_auth_flag = Arc::clone(&relay_auth_flag);
+            async move {
+                if headers.contains_key(AUTHORIZATION) {
+                    relay_auth_flag.store(true, Ordering::SeqCst);
+                }
+                let resp = reqwest::Client::new()
+                    .post(&gw_url)
+                    .header(CONTENT_TYPE, MEDIA_TYPE_OHTTP_REQ)
+                    .header(ACCEPT, MEDIA_TYPE_OHTTP_RES)
+                    .body(body.to_vec())
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let out_bytes = resp.bytes().await.unwrap();
+                let mut out_headers = HeaderMap::new();
+                out_headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE_OHTTP_RES));
+                (status, out_headers, out_bytes).into_response()
+            }
+        }),
+    );
+    let relay_addr = spawn_router(relay_router).await;
+    let relay_url = format!("http://{relay_addr}/relay");
+
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        AUTHORIZATION,
+        reqwest::header::HeaderValue::from_static("Bearer origin-secret"),
+    );
+    let authed_origin_http = reqwest::Client::builder()
+        .default_headers(default_headers)
+        .build()
+        .unwrap();
+
+    let client = PlinkoRpcClient::new(
+        ClientConfig::with_pinned_ohttp(&origin_url, &relay_url, pinned_keys)
+            .with_http_client(authed_origin_http)
+            .with_insecure_http_relay_for_tests(true),
+    )
+    .unwrap();
+
+    let manifest = client.fetch_manifest().await.unwrap();
+    assert_eq!(manifest.tables.len(), 1);
+    assert!(origin_saw_auth.load(Ordering::SeqCst));
+
+    let mut pir = client
+        .bootstrap_table(
+            "accounts",
+            1,
+            TrustedStateAnchor {
+                state_epoch: 0,
+                root: root0,
+            },
+            TrustedMirrorAnchor {
+                backend_epoch: 0,
+                snapshot_digest: Some(digest0),
+            },
+            Blake3CompactSmt::new(),
+            &[0x44u8; 32],
+            1,
+        )
+        .await
+        .unwrap();
+
+    let mut rng = ChaCha20Rng::from_seed([0x21u8; 32]);
+    let got = client
+        .query_key(&mut pir, "accounts", &k0, &mut rng)
+        .await
+        .unwrap();
+    assert_eq!(got, Some(vec![0x55; 24]));
+    assert!(!relay_saw_auth.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn query_key_does_not_follow_307_redirect_while_download_client_follows_cdn_redirect() {
+    let mut k0 = [0u8; 32];
+    k0[31] = 1;
+    let (table, params) = make_table(1, vec![(k0, vec![0x66; 24])]);
+    let root0 = table.root();
+    let digest0 = table.snapshot_digest();
+    let handle = TableHandle::new("accounts", table, params, RetentionConfig::default()).unwrap();
+    let server = PlinkoRpcServer::new();
+    server.register_table(handle).unwrap();
+    let inner_router = server.router();
+
+    let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_clone = Arc::clone(&redirect_target_hits);
+    let inner_for_manifest = inner_router.clone();
+    let inner_for_snap = inner_router.clone();
+
+    let router = Router::new()
+        .route(
+            "/pir/v1/manifest",
+            get(|| async {
+                let mut h = HeaderMap::new();
+                h.insert(LOCATION, HeaderValue::from_static("/cdn/manifest"));
+                (StatusCode::TEMPORARY_REDIRECT, h).into_response()
+            }),
+        )
+        .route(
+            "/cdn/manifest",
+            get(move || {
+                let router = inner_for_manifest.clone();
+                async move {
+                    let req = axum::http::Request::builder()
+                        .uri("/pir/v1/manifest")
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                    use tower::ServiceExt as _;
+                    router.oneshot(req).await.unwrap()
+                }
+            }),
+        )
+        .route(
+            "/pir/v1/tables/{name}/{table_epoch}/snapshots/{state_epoch}",
+            get(move |mut req: axum::extract::Request| {
+                let router = inner_for_snap.clone();
+                async move {
+                    req.extensions_mut().clear();
+                    use tower::ServiceExt as _;
+                    router.oneshot(req).await.unwrap()
+                }
+            }),
+        )
+        .route(
+            "/pir/v1/tables/{name}/query",
+            post(|| async {
+                let mut h = HeaderMap::new();
+                h.insert(LOCATION, HeaderValue::from_static("/redirected-query"));
+                (StatusCode::TEMPORARY_REDIRECT, h).into_response()
+            }),
+        )
+        .route(
+            "/redirected-query",
+            post(move || {
+                let hits = Arc::clone(&target_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+
+    let addr = spawn_router(router).await;
+    // Supply a custom redirect-following download client; query_key must STILL refuse redirects.
+    let custom_download = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .unwrap();
+    let client = PlinkoRpcClient::new(
+        ClientConfig::direct(format!("http://{addr}")).with_http_client(custom_download),
+    )
+    .unwrap();
+
+    // CDN redirect works for GET /manifest.
+    let manifest = client.fetch_manifest().await.unwrap();
+    assert_eq!(manifest.tables.len(), 1);
+
+    let mut pir = client
+        .bootstrap_table(
+            "accounts",
+            1,
+            TrustedStateAnchor {
+                state_epoch: 0,
+                root: root0,
+            },
+            TrustedMirrorAnchor {
+                backend_epoch: 0,
+                snapshot_digest: Some(digest0),
+            },
+            Blake3CompactSmt::new(),
+            &[0x51u8; 32],
+            1,
+        )
+        .await
+        .unwrap();
+
+    // POST /query receiving 307 MUST NOT resend to /redirected-query.
+    let mut rng = ChaCha20Rng::from_seed([0x52u8; 32]);
+    let err = client
+        .query_key(&mut pir, "accounts", &k0, &mut rng)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::HttpStatus { status: 307, .. }));
+    assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn query_key_cancellation_and_read_timeout_release_pending_reservation() {
+    let mut k0 = [0u8; 32];
+    k0[31] = 1;
+    let (table, params) = make_table(1, vec![(k0, vec![0x77; 24])]);
+    let root0 = table.root();
+    let digest0 = table.snapshot_digest();
+    let handle = TableHandle::new("accounts", table, params, RetentionConfig::default()).unwrap();
+    let server = PlinkoRpcServer::new();
+    server.register_table(handle.clone()).unwrap();
+    let inner_router = server.router();
+
+    let stall_queries = Arc::new(AtomicBool::new(true));
+    let stall_flag = Arc::clone(&stall_queries);
+    let inner_for_fallback = inner_router.clone();
+    let inner_for_query = inner_router.clone();
+
+    let router = Router::new()
+        .route(
+            "/pir/v1/tables/{name}/query",
+            post(move |mut req: axum::extract::Request| {
+                let stall = Arc::clone(&stall_flag);
+                let router = inner_for_query.clone();
+                async move {
+                    if stall.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    req.extensions_mut().clear();
+                    use tower::ServiceExt as _;
+                    router.oneshot(req).await.unwrap()
+                }
+            }),
+        )
+        .fallback(move |mut req: axum::extract::Request| {
+            let router = inner_for_fallback.clone();
+            async move {
+                req.extensions_mut().clear();
+                use tower::ServiceExt as _;
+                router.oneshot(req).await.unwrap()
+            }
+        });
+
+    let addr = spawn_router(router).await;
+    let base_url = format!("http://{addr}");
+    // Use normal timeouts for setup, delta sync, and final query so slow CI runners
+    // cannot flake; apply the tight 150 ms read timeout only to the deliberately stalled query.
+    let normal_client = PlinkoRpcClient::new(ClientConfig::direct(&base_url)).unwrap();
+    let short_timeout_client = PlinkoRpcClient::new(
+        ClientConfig::direct(&base_url).with_read_timeout(Some(Duration::from_millis(150))),
+    )
+    .unwrap();
+
+    let mut pir = normal_client
+        .bootstrap_table(
+            "accounts",
+            1,
+            TrustedStateAnchor {
+                state_epoch: 0,
+                root: root0,
+            },
+            TrustedMirrorAnchor {
+                backend_epoch: 0,
+                snapshot_digest: Some(digest0),
+            },
+            Blake3CompactSmt::new(),
+            &[0x61u8; 32],
+            1,
+        )
+        .await
+        .unwrap();
+
+    let mut rng = ChaCha20Rng::from_seed([0x62u8; 32]);
+
+    // 1. Caller cancels query_key mid-flight via tokio::time::timeout -> guard retires pending lookup.
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(40),
+        normal_client.query_key(&mut pir, "accounts", &k0, &mut rng),
+    )
+    .await;
+    assert!(timed_out.is_err());
+
+    // 2. Next query hits configured 150 ms read_timeout cleanly and also leaves no stuck reservation.
+    let err = short_timeout_client
+        .query_key(&mut pir, "accounts", &k0, &mut rng)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Transport(_)));
+
+    // 3. Delta sync and subsequent normal query both succeed (no QueryInFlight stuck state).
+    let u1 = handle
+        .apply_batch(&[SubtreeMutation::Upsert {
+            smt_key: k0,
+            value: vec![0x88; 24],
+        }])
+        .unwrap();
+    let root1 = handle.current_root();
+    let applied = normal_client
+        .sync_deltas(
+            &mut pir,
+            "accounts",
+            &[(
+                TrustedStateAnchor {
+                    state_epoch: 1,
+                    root: root1,
+                },
+                u1.to_backend_epoch,
+            )],
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied, 1);
+
+    stall_queries.store(false, Ordering::SeqCst);
+    let got = normal_client
+        .query_key(&mut pir, "accounts", &k0, &mut rng)
+        .await
+        .unwrap();
+    assert_eq!(got, Some(vec![0x88; 24]));
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_inflated_hint_allocation_and_fetch_deltas_validates_endpoints() {
+    let mut k0 = [0u8; 32];
+    k0[31] = 1;
+    let (table, params) = make_table(1, vec![(k0, vec![0x12; 24])]);
+    let root0 = table.root();
+    let digest0 = table.snapshot_digest();
+    let spec = table.spec().clone();
+    let db_bytes = table.database().to_vec();
+
+    // Craft an adversarial PSS1 header with valid geometry/epochs/digest but huge num_primary
+    // that would exhaust client memory if passed straight to VerifiedSubtreeHintBuilder::new.
+    let huge_params = MultiLevelParams::custom(
+        spec.num_buckets(),
+        spec.record_size(),
+        vec![LevelSpec {
+            block_size: 16,
+            num_blocks: spec.num_buckets().div_ceil(16),
+            num_primary: 10_000_000,
+            num_backup: 10_000_000,
+            backend: LevelBackend::FlatAes,
+        }],
+    )
+    .unwrap();
+    let adversarial_hdr = SubtreeSnapshotHeader {
+        spec: spec.clone(),
+        params: huge_params,
+        hasher_id: Blake3CompactSmt::new().hasher_id(),
+        state_epoch: 0,
+        backend_epoch: 0,
+        snapshot_digest: digest0,
+        overflow: BTreeMap::new(),
+    }
+    .encode()
+    .unwrap();
+    let mut adversarial_snap = adversarial_hdr;
+    adversarial_snap.extend_from_slice(&db_bytes);
+
+    let handle = TableHandle::new("accounts", table, params, RetentionConfig::default()).unwrap();
+    let u1 = handle
+        .apply_batch(&[SubtreeMutation::Upsert {
+            smt_key: k0,
+            value: vec![0x34; 24],
+        }])
+        .unwrap();
+    let empty_psd1 = encode_delta_stream(&[]).unwrap();
+    let single_u1_psd1 = encode_delta_stream(std::slice::from_ref(&u1)).unwrap();
+
+    let adv_snap_arc = Arc::new(adversarial_snap);
+    let empty_psd1_arc = Arc::new(empty_psd1);
+    let single_u1_arc = Arc::new(single_u1_psd1);
+
+    let router = Router::new()
+        .route(
+            "/pir/v1/tables/accounts/1/snapshots/0",
+            get({
+                let snap = Arc::clone(&adv_snap_arc);
+                move || {
+                    let snap = Arc::clone(&snap);
+                    async move { (StatusCode::OK, snap.as_ref().clone()) }
+                }
+            }),
+        )
+        .route(
+            "/pir/v1/tables/accounts/1/deltas/0..0",
+            get({
+                let empty = Arc::clone(&empty_psd1_arc);
+                move || {
+                    let empty = Arc::clone(&empty);
+                    async move { (StatusCode::OK, empty.as_ref().clone()) }
+                }
+            }),
+        )
+        .route(
+            "/pir/v1/tables/accounts/1/deltas/0..1",
+            get({
+                // Maliciously returns empty PSD1 for non-empty 0..1 range.
+                let empty = Arc::clone(&empty_psd1_arc);
+                move || {
+                    let empty = Arc::clone(&empty);
+                    async move { (StatusCode::OK, empty.as_ref().clone()) }
+                }
+            }),
+        )
+        .route(
+            "/pir/v1/tables/accounts/1/deltas/0..2",
+            get({
+                // Returns only 0..1 for requested 0..2 range.
+                let single = Arc::clone(&single_u1_arc);
+                move || {
+                    let single = Arc::clone(&single);
+                    async move { (StatusCode::OK, single.as_ref().clone()) }
+                }
+            }),
+        )
+        .route(
+            "/pir/v1/tables/accounts/1/deltas/1..1",
+            get({
+                // Maliciously returns non-empty PSD1 for empty 1..1 range.
+                let single = Arc::clone(&single_u1_arc);
+                move || {
+                    let single = Arc::clone(&single);
+                    async move { (StatusCode::OK, single.as_ref().clone()) }
+                }
+            }),
+        )
+        .route(
+            "/pir/v1/tables/accounts/2/deltas/0..1",
+            get({
+                // Returns table_epoch=1 delta for requested table_epoch=2.
+                let single = Arc::clone(&single_u1_arc);
+                move || {
+                    let single = Arc::clone(&single);
+                    async move { (StatusCode::OK, single.as_ref().clone()) }
+                }
+            }),
+        );
+
+    let addr = spawn_router(router).await;
+    let client = PlinkoRpcClient::new(
+        ClientConfig::direct(format!("http://{addr}")).with_max_hint_init_bytes(8 * 1024 * 1024),
+    )
+    .unwrap();
+
+    // Adversarial inflated hint params rejected BEFORE allocating hint buffers.
+    let err = client
+        .bootstrap_table(
+            "accounts",
+            1,
+            TrustedStateAnchor {
+                state_epoch: 0,
+                root: root0,
+            },
+            TrustedMirrorAnchor {
+                backend_epoch: 0,
+                snapshot_digest: Some(digest0),
+            },
+            Blake3CompactSmt::new(),
+            &[0x71u8; 32],
+            1,
+        )
+        .await
+        .err()
+        .expect("expected hint allocation budget failure");
+    assert!(matches!(
+        err,
+        ClientError::Wire(WireError::BudgetExceeded(_))
+    ));
+
+    // fetch_deltas endpoint checks:
+    assert!(client
+        .fetch_deltas("accounts", 1, 0, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        client.fetch_deltas("accounts", 1, 2, 1).await.unwrap_err(),
+        ClientError::Wire(WireError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        client.fetch_deltas("accounts", 1, 0, 1).await.unwrap_err(),
+        ClientError::MirrorMismatch(_)
+    ));
+    assert!(matches!(
+        client.fetch_deltas("accounts", 1, 0, 2).await.unwrap_err(),
+        ClientError::MirrorMismatch(_)
+    ));
+    assert!(matches!(
+        client.fetch_deltas("accounts", 1, 1, 1).await.unwrap_err(),
+        ClientError::MirrorMismatch(_)
+    ));
+    assert!(matches!(
+        client.fetch_deltas("accounts", 2, 0, 1).await.unwrap_err(),
+        ClientError::MirrorMismatch(_)
+    ));
 }

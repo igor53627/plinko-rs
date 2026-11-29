@@ -4,11 +4,11 @@
 use plinko::multilevel::{MultiLevelAnswer, MultiLevelParams, MultiLevelQuery, MultiLevelServer};
 use plinko::subtree::wire::{
     encode_delta_stream, validate_table_name, SubtreeSnapshotHeader, TableManifestEntry, WireError,
-    MAX_WIRE_DELTA_STREAM_FRAMES,
+    MAX_WIRE_DELTA_STREAM_BYTES, MAX_WIRE_DELTA_STREAM_FRAMES, MAX_WIRE_SNAPSHOT_HEADER_BYTES,
 };
 use plinko::subtree::{
-    SmtHasher, SubtreeEpochUpdate, SubtreeError, SubtreeLookupAnswer, SubtreeLookupQuery,
-    SubtreeMutation, SubtreeTable,
+    OverflowOp, SmtHasher, SubtreeEpochUpdate, SubtreeError, SubtreeLookupAnswer,
+    SubtreeLookupQuery, SubtreeMutation, SubtreeTable,
 };
 use std::collections::{BTreeSet, VecDeque};
 use std::error::Error;
@@ -64,6 +64,11 @@ pub enum StoreError {
     },
     /// Attempted to register a duplicate table name in `PlinkoRpcServer`.
     DuplicateTable(String),
+    /// Attempted to register more than `MAX_MANIFEST_TABLES` distinct tables in `PlinkoRpcServer`.
+    TooManyTables {
+        /// Maximum number of distinct tables permitted in one manifest.
+        max_tables: usize,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -77,6 +82,10 @@ impl fmt::Display for StoreError {
                 "rebuild must strictly advance table_epoch (previous {previous}, got {got})"
             ),
             Self::DuplicateTable(name) => write!(f, "table '{name}' is already registered"),
+            Self::TooManyTables { max_tables } => write!(
+                f,
+                "cannot register more than {max_tables} distinct tables in one manifest"
+            ),
         }
     }
 }
@@ -149,6 +158,13 @@ pub enum DeltaLookupError {
     BoundaryNotFound,
     /// Requested range exceeds `MAX_WIRE_DELTA_STREAM_FRAMES`.
     TooManyFrames,
+    /// Encoded `PSD1` response would exceed the configured byte budget
+    /// (at most `MAX_WIRE_DELTA_STREAM_BYTES`); callers should request smaller
+    /// ranges at committed epoch boundaries.
+    ResponseTooLarge {
+        /// Enforced maximum encoded `PSD1` byte length.
+        max_bytes: usize,
+    },
     /// Wire encoding failure.
     Wire(WireError),
 }
@@ -209,20 +225,28 @@ struct RetainedSnapshot {
     payload: SnapshotPayload,
 }
 
+#[derive(Clone)]
+struct RetainedDelta {
+    update: SubtreeEpochUpdate,
+    encoded_len: usize,
+}
+
 struct ManagedTable<H: SmtHasher> {
     table: SubtreeTable<H>,
     params: MultiLevelParams,
     retention: RetentionConfig,
+    max_snapshot_header_bytes: usize,
+    max_delta_stream_bytes: usize,
     current_snapshot: SnapshotPayload,
     retained_snapshots: VecDeque<RetainedSnapshot>,
-    deltas: VecDeque<SubtreeEpochUpdate>,
+    deltas: VecDeque<RetainedDelta>,
 }
 
 impl<H: SmtHasher> ManagedTable<H> {
     fn oldest_delta_from_epoch(&self) -> u64 {
         self.deltas
             .front()
-            .map_or(self.table.state_epoch(), |u| u.from_state_epoch)
+            .map_or(self.table.state_epoch(), |d| d.update.from_state_epoch)
     }
 
     fn effective_query_window(&self) -> usize {
@@ -234,13 +258,14 @@ impl<H: SmtHasher> ManagedTable<H> {
     fn build_full_snapshot_payload(
         table: &SubtreeTable<H>,
         params: &MultiLevelParams,
+        max_header_bytes: usize,
     ) -> Result<SnapshotPayload, StoreError> {
         let db: &[u8] = table.database();
         let pages: Vec<Arc<[u8]>> = db
             .chunks(SNAPSHOT_PAGE_SIZE)
             .map(Arc::<[u8]>::from)
             .collect();
-        Self::finish_snapshot_payload(table, params, Arc::from(pages), db.len())
+        Self::finish_snapshot_payload(table, params, Arc::from(pages), db.len(), max_header_bytes)
     }
 
     fn build_cow_snapshot_payload(
@@ -248,6 +273,7 @@ impl<H: SmtHasher> ManagedTable<H> {
         params: &MultiLevelParams,
         prev_pages: &[Arc<[u8]>],
         update: &SubtreeEpochUpdate,
+        max_header_bytes: usize,
     ) -> Result<SnapshotPayload, StoreError> {
         let db: &[u8] = table.database();
         let record_size: usize = table.spec().record_size();
@@ -271,7 +297,7 @@ impl<H: SmtHasher> ManagedTable<H> {
             }
         }
 
-        Self::finish_snapshot_payload(table, params, Arc::from(pages), db.len())
+        Self::finish_snapshot_payload(table, params, Arc::from(pages), db.len(), max_header_bytes)
     }
 
     fn finish_snapshot_payload(
@@ -279,6 +305,7 @@ impl<H: SmtHasher> ManagedTable<H> {
         params: &MultiLevelParams,
         pages: Arc<[Arc<[u8]>]>,
         database_len: usize,
+        max_header_bytes: usize,
     ) -> Result<SnapshotPayload, StoreError> {
         let digest: [u8; 32] = table.snapshot_digest();
         let header = SubtreeSnapshotHeader {
@@ -290,7 +317,7 @@ impl<H: SmtHasher> ManagedTable<H> {
             snapshot_digest: digest,
             overflow: table.overflow().clone(),
         };
-        let header_bytes: Vec<u8> = header.encode()?;
+        let header_bytes: Vec<u8> = header.encode_with_limit(max_header_bytes)?;
         Ok(SnapshotPayload {
             header: Arc::from(header_bytes),
             pages,
@@ -350,19 +377,42 @@ impl<H: SmtHasher> TableHandle<H> {
         let name_str: String = name.into();
         validate_table_name(&name_str)?;
         validate_params_against_table(&table, &params)?;
-        let current_snapshot: SnapshotPayload =
-            ManagedTable::build_full_snapshot_payload(&table, &params)?;
+        let current_snapshot: SnapshotPayload = ManagedTable::build_full_snapshot_payload(
+            &table,
+            &params,
+            MAX_WIRE_SNAPSHOT_HEADER_BYTES,
+        )?;
         Ok(Self {
             name: Arc::from(name_str),
             inner: Arc::new(RwLock::new(ManagedTable {
                 table,
                 params,
                 retention,
+                max_snapshot_header_bytes: MAX_WIRE_SNAPSHOT_HEADER_BYTES,
+                max_delta_stream_bytes: MAX_WIRE_DELTA_STREAM_BYTES,
                 current_snapshot,
                 retained_snapshots: VecDeque::new(),
                 deltas: VecDeque::new(),
             })),
         })
+    }
+
+    /// Sets a tighter per-table `PSS1` snapshot header byte cap (clamped to
+    /// [`MAX_WIRE_SNAPSHOT_HEADER_BYTES`]).
+    pub fn with_max_snapshot_header_bytes(self, max_bytes: usize) -> Self {
+        let mut guard = self.inner.write().expect("table lock poisoned");
+        guard.max_snapshot_header_bytes = max_bytes.min(MAX_WIRE_SNAPSHOT_HEADER_BYTES);
+        drop(guard);
+        self
+    }
+
+    /// Sets a tighter per-table `PSD1` delta stream response byte cap (clamped
+    /// to [`MAX_WIRE_DELTA_STREAM_BYTES`]).
+    pub fn with_max_delta_stream_bytes(self, max_bytes: usize) -> Self {
+        let mut guard = self.inner.write().expect("table lock poisoned");
+        guard.max_delta_stream_bytes = max_bytes.min(MAX_WIRE_DELTA_STREAM_BYTES);
+        drop(guard);
+        self
     }
 
     /// Returns the route name of this table.
@@ -416,6 +466,11 @@ impl<H: SmtHasher> TableHandle<H> {
     /// the resulting [`SubtreeEpochUpdate`] (bounded by `max_delta_epochs`),
     /// and updates the copy-on-write snapshot by cloning only pages touched by
     /// `bucket_patches`.
+    ///
+    /// If snapshot header encoding would exceed the configured byte budget (for
+    /// example when overflow entries push `PSS1` past 16 MiB), the batch fails
+    /// cleanly and leaves the prior epoch, table, snapshot, and delta window
+    /// untouched.
     pub fn apply_batch(
         &self,
         mutations: &[SubtreeMutation],
@@ -424,20 +479,58 @@ impl<H: SmtHasher> TableHandle<H> {
         let prev_table_epoch: u64 = guard.table.spec().table_epoch;
         let prev_state_epoch: u64 = guard.table.state_epoch();
         let prev_snapshot: SnapshotPayload = guard.current_snapshot.clone();
+        let max_header_bytes: usize = guard.max_snapshot_header_bytes;
 
-        let update: SubtreeEpochUpdate = guard.table.apply_batch(mutations)?;
-        let next_snapshot: SnapshotPayload = ManagedTable::build_cow_snapshot_payload(
-            &guard.table,
-            &guard.params,
-            &prev_snapshot.pages,
-            &update,
-        )?;
+        // Check a conservative upper bound on the post-batch PSS1 header size.
+        // Only when an upsert could push the header past the limit do we stage
+        // the mutation on a cloned SubtreeTable so failure leaves the live table
+        // untouched; steady-state updates mutate in place with zero extra copy.
+        let upsert_count: usize = mutations
+            .iter()
+            .filter(|m| matches!(m, SubtreeMutation::Upsert { .. }))
+            .count();
+        let max_overflow_len: usize = guard.table.overflow().len().saturating_add(upsert_count);
+        let upper_bound_header_len: Option<usize> = snapshot_header_wire_len(
+            guard.params.levels.len(),
+            guard.table.spec().value_size,
+            max_overflow_len,
+        );
+        let needs_staging: bool = upper_bound_header_len.is_none_or(|n| n > max_header_bytes);
+
+        let (update, next_snapshot): (SubtreeEpochUpdate, SnapshotPayload) = if needs_staging {
+            let mut staged_table: SubtreeTable<H> = guard.table.clone();
+            let upd: SubtreeEpochUpdate = staged_table.apply_batch(mutations)?;
+            let snap: SnapshotPayload = ManagedTable::build_cow_snapshot_payload(
+                &staged_table,
+                &guard.params,
+                &prev_snapshot.pages,
+                &upd,
+                max_header_bytes,
+            )?;
+            guard.table = staged_table;
+            (upd, snap)
+        } else {
+            let upd: SubtreeEpochUpdate = guard.table.apply_batch(mutations)?;
+            let snap: SnapshotPayload = ManagedTable::build_cow_snapshot_payload(
+                &guard.table,
+                &guard.params,
+                &prev_snapshot.pages,
+                &upd,
+                max_header_bytes,
+            )?;
+            (upd, snap)
+        };
+
+        let encoded_len: usize = epoch_update_encoded_len(&update).unwrap_or(usize::MAX);
 
         guard.push_retained_snapshot(prev_table_epoch, prev_state_epoch, prev_snapshot);
         guard.current_snapshot = next_snapshot;
 
         if guard.retention.max_delta_epochs > 0 {
-            guard.deltas.push_back(update.clone());
+            guard.deltas.push_back(RetainedDelta {
+                update: update.clone(),
+                encoded_len,
+            });
             while guard.deltas.len() > guard.retention.max_delta_epochs {
                 guard.deltas.pop_front();
             }
@@ -457,8 +550,13 @@ impl<H: SmtHasher> TableHandle<H> {
         new_params: MultiLevelParams,
     ) -> Result<(), StoreError> {
         validate_params_against_table(&new_table, &new_params)?;
+        let max_header_bytes: usize = self
+            .inner
+            .read()
+            .expect("table lock poisoned")
+            .max_snapshot_header_bytes;
         let next_snapshot: SnapshotPayload =
-            ManagedTable::build_full_snapshot_payload(&new_table, &new_params)?;
+            ManagedTable::build_full_snapshot_payload(&new_table, &new_params, max_header_bytes)?;
 
         let mut guard = self.inner.write().expect("table lock poisoned");
         let prev_table_epoch: u64 = guard.table.spec().table_epoch;
@@ -468,6 +566,11 @@ impl<H: SmtHasher> TableHandle<H> {
                 previous: prev_table_epoch,
                 got: next_table_epoch,
             });
+        }
+        if next_snapshot.header.len() > guard.max_snapshot_header_bytes {
+            return Err(StoreError::Wire(WireError::BudgetExceeded(
+                "snapshot header exceeds max_bytes",
+            )));
         }
 
         let prev_state_epoch: u64 = guard.table.state_epoch();
@@ -548,18 +651,23 @@ impl<H: SmtHasher + Send + Sync + 'static> ServedTable for TableHandle<H> {
             });
         }
         if from_epoch == to_epoch {
+            let max_bytes: usize = guard.max_delta_stream_bytes;
+            // Fixed empty PSD1 frame size: magic (4) + version (2) + frame_count (4) = 10 bytes.
+            if 10 > max_bytes {
+                return Err(DeltaLookupError::ResponseTooLarge { max_bytes });
+            }
             return encode_delta_stream(&[]).map_err(DeltaLookupError::Wire);
         }
 
         let start_idx: usize = guard
             .deltas
             .iter()
-            .position(|u| u.from_state_epoch == from_epoch)
+            .position(|d| d.update.from_state_epoch == from_epoch)
             .ok_or(DeltaLookupError::BoundaryNotFound)?;
         let end_idx: usize = guard
             .deltas
             .iter()
-            .position(|u| u.to_state_epoch == to_epoch)
+            .position(|d| d.update.to_state_epoch == to_epoch)
             .ok_or(DeltaLookupError::BoundaryNotFound)?;
         if end_idx < start_idx {
             return Err(DeltaLookupError::BoundaryNotFound);
@@ -568,14 +676,29 @@ impl<H: SmtHasher + Send + Sync + 'static> ServedTable for TableHandle<H> {
         if count > MAX_WIRE_DELTA_STREAM_FRAMES {
             return Err(DeltaLookupError::TooManyFrames);
         }
+        // Pre-check exact PSD1 encoded byte length before cloning or serializing.
+        // Framing: magic (4) + version (2) + frame_count (4) + sum_i (frame_len (4) + frame_i).
+        let max_bytes: usize = guard.max_delta_stream_bytes;
+        let mut total_bytes: usize = 10;
+        for d in guard.deltas.iter().skip(start_idx).take(count) {
+            total_bytes = total_bytes
+                .checked_add(4)
+                .and_then(|n| n.checked_add(d.encoded_len))
+                .ok_or(DeltaLookupError::ResponseTooLarge { max_bytes })?;
+            if total_bytes > max_bytes {
+                return Err(DeltaLookupError::ResponseTooLarge { max_bytes });
+            }
+        }
         let slice: Vec<SubtreeEpochUpdate> = guard
             .deltas
             .iter()
             .skip(start_idx)
             .take(count)
-            .cloned()
+            .map(|d| d.update.clone())
             .collect();
-        encode_delta_stream(&slice).map_err(DeltaLookupError::Wire)
+        let encoded: Vec<u8> = encode_delta_stream(&slice).map_err(DeltaLookupError::Wire)?;
+        debug_assert_eq!(encoded.len(), total_bytes);
+        Ok(encoded)
     }
 
     fn answer_query(
@@ -617,7 +740,7 @@ impl<H: SmtHasher + Send + Sync + 'static> ServedTable for TableHandle<H> {
         let start_idx: usize = guard
             .deltas
             .iter()
-            .position(|u| u.from_state_epoch == query.state_epoch)
+            .position(|d| d.update.from_state_epoch == query.state_epoch)
             .ok_or(QueryWindowError::WindowExpired {
                 current_table_epoch: cur_table_epoch,
                 current_state_epoch: cur_state_epoch,
@@ -630,7 +753,7 @@ impl<H: SmtHasher + Send + Sync + 'static> ServedTable for TableHandle<H> {
             });
         }
 
-        let target_backend_epoch: u64 = guard.deltas[start_idx].from_backend_epoch;
+        let target_backend_epoch: u64 = guard.deltas[start_idx].update.from_backend_epoch;
         let mut answer: MultiLevelAnswer = MultiLevelServer::answer(
             guard.table.database(),
             &guard.params,
@@ -641,8 +764,8 @@ impl<H: SmtHasher + Send + Sync + 'static> ServedTable for TableHandle<H> {
 
         // MultiLevelServer::answer already validated `query.query.level`, `colors`, and `offsets`.
         let block_size: usize = guard.params.levels[query.query.level].block_size;
-        for upd in guard.deltas.iter().skip(start_idx) {
-            for patch in &upd.bucket_patches {
+        for retained in guard.deltas.iter().skip(start_idx) {
+            for patch in &retained.update.bucket_patches {
                 let idx: usize = patch.bucket_idx;
                 let blk: usize = idx / block_size;
                 let off: usize = idx % block_size;
@@ -684,4 +807,49 @@ fn validate_params_against_table<H: SmtHasher>(
         ));
     }
     Ok(())
+}
+
+/// Computes the exact `PSS1` wire frame byte length for a snapshot header.
+fn snapshot_header_wire_len(
+    num_levels: usize,
+    value_size: usize,
+    overflow_len: usize,
+) -> Option<usize> {
+    let levels_bytes: usize = num_levels.checked_mul(17)?;
+    let ov_entry_bytes: usize = 32usize.checked_add(value_size)?;
+    let ov_bytes: usize = overflow_len.checked_mul(ov_entry_bytes)?;
+    // 10 (prefix) + 18 (spec) + 13 (params header) + 32 (hasher_id) + 8 + 8 + 32 + 4 = 125.
+    125usize.checked_add(levels_bytes)?.checked_add(ov_bytes)
+}
+
+/// Computes the exact `PSU1` wire frame byte length of one [`SubtreeEpochUpdate`]
+/// without allocating.
+fn epoch_update_encoded_len(update: &SubtreeEpochUpdate) -> Option<usize> {
+    // 4 (magic) + 2 (ver) + 5*8 (epochs) + 32 (new_root) = 78.
+    let mut len: usize = 78;
+    // cap_updates: 4 + len * (4 + 32).
+    len = len
+        .checked_add(4)?
+        .checked_add(update.cap_updates.len().checked_mul(36)?)?;
+    // bucket_patches: 4 + sum_p (4 + 4 + sum_r (4 + 4 + data.len())).
+    len = len.checked_add(4)?;
+    for patch in &update.bucket_patches {
+        len = len.checked_add(8)?;
+        for (_, data) in &patch.runs {
+            len = len.checked_add(8)?.checked_add(data.len())?;
+        }
+    }
+    // overflow_ops: 4 + sum_op (Remove => 33, Upsert => 37 + value.len()).
+    len = len.checked_add(4)?;
+    for op in &update.overflow_ops {
+        match op {
+            OverflowOp::Remove { .. } => {
+                len = len.checked_add(33)?;
+            }
+            OverflowOp::Upsert { value, .. } => {
+                len = len.checked_add(37)?.checked_add(value.len())?;
+            }
+        }
+    }
+    Some(len)
 }

@@ -28,4 +28,5 @@ http-body-util = "0.1"
 hyper = { version = "1.6", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rand_chacha = "0.3"
+tokio = { version = "1.44", features = ["time"] }
 tower = { version = "0.5", features = ["util"] }

@@ -21,28 +21,43 @@ use crate::ohttp::{
 use crate::server::{
     HEADER_CURRENT_STATE_EPOCH, HEADER_CURRENT_TABLE_EPOCH, HEADER_OLDEST_DELTA_EPOCH,
 };
-use plinko::multilevel::{MultiLevelClient, MultiLevelError};
+use plinko::multilevel::{
+    LevelBackend, MultiLevelAnswer, MultiLevelClient, MultiLevelError, MultiLevelParams,
+    DEFAULT_STREAM_CHUNK_BYTES,
+};
 use plinko::subtree::wire::{
     decode_delta_stream_with_limit, decode_subtree_answer_with_limit, encode_subtree_query,
     validate_table_name, RpcManifest, SubtreeSnapshotHeader, WireError, MAX_WIRE_ANSWER_BYTES,
     MAX_WIRE_DELTA_STREAM_BYTES, MAX_WIRE_MANIFEST_BYTES, MAX_WIRE_SNAPSHOT_HEADER_BYTES,
 };
 use plinko::subtree::{
-    SmtHasher, SubtreeClient, SubtreeClientError, SubtreeEpochUpdate, SubtreeError,
-    SubtreeLookupPlan, VerifiedSubtreeHintBuilder,
+    PendingSubtreeLookup, SmtHasher, SubtreeClient, SubtreeClientError, SubtreeEpochUpdate,
+    SubtreeError, SubtreeLookupAnswer, SubtreeLookupPlan, VerifiedSubtreeHintBuilder,
 };
 use rand::Rng;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::StatusCode;
 use std::error::Error;
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 
 /// Maximum RFC 9458 `application/ohttp-keys` response size (`64 KiB`).
 pub const MAX_OHTTP_KEYS_BYTES: usize = 64 * 1024;
 /// Maximum encapsulated `message/ohttp-res` response size (`MAX_WIRE_ANSWER_BYTES + 64 KiB`).
 pub const MAX_OHTTP_RESPONSE_BYTES: usize = MAX_WIRE_ANSWER_BYTES + 64 * 1024;
+/// Default TCP/TLS connect timeout applied to internally constructed HTTP clients.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default per-read socket timeout applied to internally constructed HTTP clients.
+///
+/// Applied per read rather than as a total-body cap so large streaming snapshots
+/// continue transferring while stalled origins or relays fail promptly.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default upper bound (`512 MiB`) on hint-buffer and bucket-root memory allocated
+/// during [`PlinkoRpcClient::bootstrap_table`] before verifying the database stream.
+pub const DEFAULT_MAX_HINT_INIT_BYTES: usize = 512 * 1024 * 1024;
 
 /// Externally authenticated consensus anchor supplied out-of-band by the caller
 /// (for example from a signed block header or light client).
@@ -113,9 +128,28 @@ pub struct ClientConfig {
     pub origin_url: String,
     /// Transport mode for online PIR queries (`Direct` or `Ohttp`).
     pub query_transport: QueryTransport,
-    /// Optional pre-configured [`reqwest::Client`]. When `None`, a minimal
-    /// pure-Rust `rustls` client with no `User-Agent` or cookie store is built.
+    /// Optional pre-configured [`reqwest::Client`] used only for origin/CDN
+    /// `GET` downloads (manifest, OHTTP keys, snapshots, deltas).
+    ///
+    /// Online queries (`POST /query` and OHTTP relay `POST`) always use an
+    /// internally constructed, credential-free, no-redirect client so neither
+    /// HTTP redirects nor default origin `Authorization` headers can resend a
+    /// query or leak credentials to a relay.
     pub http_client: Option<reqwest::Client>,
+    /// Optional TCP/TLS connect timeout for internally constructed HTTP clients.
+    /// Defaults to [`DEFAULT_CONNECT_TIMEOUT`].
+    pub connect_timeout: Option<Duration>,
+    /// Optional per-read socket timeout for internally constructed HTTP clients.
+    /// Defaults to [`DEFAULT_READ_TIMEOUT`].
+    pub read_timeout: Option<Duration>,
+    /// Upper bound in bytes on hint-driven memory allocations permitted during
+    /// [`PlinkoRpcClient::bootstrap_table`] before the database stream is
+    /// verified. Defaults to [`DEFAULT_MAX_HINT_INIT_BYTES`].
+    pub max_hint_init_bytes: usize,
+    /// Test-only opt-in permitting plaintext `http://` loopback OHTTP relay URLs
+    /// (`localhost`, `127.0.0.0/8`, `[::1]`). Defaults to `false`, requiring
+    /// `https://` per RFC 9458.
+    pub allow_insecure_http_relay_for_tests: bool,
 }
 
 impl ClientConfig {
@@ -125,11 +159,18 @@ impl ClientConfig {
             origin_url: origin_url.into(),
             query_transport: QueryTransport::Direct,
             http_client: None,
+            connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+            read_timeout: Some(DEFAULT_READ_TIMEOUT),
+            max_hint_init_bytes: DEFAULT_MAX_HINT_INIT_BYTES,
+            allow_insecure_http_relay_for_tests: false,
         }
     }
 
     /// Builds a [`ClientConfig`] encapsulating online PIR queries via RFC 9458
     /// OHTTP through `relay_url` using pinned `application/ohttp-keys` bytes.
+    ///
+    /// `relay_url` must use `https://` unless
+    /// [`Self::with_insecure_http_relay_for_tests`] is enabled for loopback tests.
     pub fn with_pinned_ohttp(
         origin_url: impl Into<String>,
         relay_url: impl Into<String>,
@@ -142,7 +183,42 @@ impl ClientConfig {
                 key_source: OhttpKeySource::Pinned(pinned_key_configs),
             },
             http_client: None,
+            connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+            read_timeout: Some(DEFAULT_READ_TIMEOUT),
+            max_hint_init_bytes: DEFAULT_MAX_HINT_INIT_BYTES,
+            allow_insecure_http_relay_for_tests: false,
         }
+    }
+
+    /// Supplies a custom [`reqwest::Client`] for origin/CDN `GET` downloads.
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// Overrides the connect timeout for internally constructed HTTP clients.
+    pub fn with_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Overrides the per-read socket timeout for internally constructed HTTP clients.
+    pub fn with_read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
+    /// Overrides the hint-init memory allocation budget enforced before
+    /// constructing [`VerifiedSubtreeHintBuilder`].
+    pub fn with_max_hint_init_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_hint_init_bytes = max_bytes;
+        self
+    }
+
+    /// Enables or disables plaintext `http://` loopback OHTTP relay URLs for tests.
+    pub fn with_insecure_http_relay_for_tests(mut self, allow: bool) -> Self {
+        self.allow_insecure_http_relay_for_tests = allow;
+        self
     }
 }
 
@@ -275,7 +351,9 @@ impl From<SubtreeError> for ClientError {
 pub struct PlinkoRpcClient {
     origin_url: String,
     query_transport: QueryTransport,
-    http: reqwest::Client,
+    download_http: reqwest::Client,
+    query_http: reqwest::Client,
+    max_hint_init_bytes: usize,
     cached_ohttp_keys: Arc<RwLock<Option<Vec<u8>>>>,
 }
 
@@ -288,12 +366,19 @@ impl PlinkoRpcClient {
                 "origin_url must not be empty".to_owned(),
             ));
         }
-        let http: reqwest::Client = match config.http_client {
+        if let QueryTransport::Ohttp { relay_url, .. } = &config.query_transport {
+            validate_relay_url(relay_url, config.allow_insecure_http_relay_for_tests)?;
+        }
+        let download_http: reqwest::Client = match config.http_client {
             Some(c) => c,
-            None => reqwest::Client::builder()
-                .build()
-                .map_err(|e| ClientError::Transport(e.to_string()))?,
+            None => build_http_client(config.connect_timeout, config.read_timeout, false)?,
         };
+        // Dedicated credential-free, no-redirect client for online queries
+        // (both direct POST /query and OHTTP relay POST): guarantees at most
+        // one POST per query_key call, blocks HTTPS->HTTP redirect downgrades,
+        // and prevents caller origin Authorization headers from leaking to relays.
+        let query_http: reqwest::Client =
+            build_http_client(config.connect_timeout, config.read_timeout, true)?;
         let initial_keys: Option<Vec<u8>> = match &config.query_transport {
             QueryTransport::Ohttp {
                 key_source: OhttpKeySource::Pinned(keys),
@@ -304,7 +389,9 @@ impl PlinkoRpcClient {
         Ok(Self {
             origin_url,
             query_transport: config.query_transport,
-            http,
+            download_http,
+            query_http,
+            max_hint_init_bytes: config.max_hint_init_bytes,
             cached_ohttp_keys: Arc::new(RwLock::new(initial_keys)),
         })
     }
@@ -316,7 +403,7 @@ impl PlinkoRpcClient {
     pub async fn fetch_manifest(&self) -> Result<RpcManifest, ClientError> {
         let url: String = format!("{}/pir/v1/manifest", self.origin_url);
         let mut resp = self
-            .http
+            .download_http
             .get(&url)
             .send()
             .await
@@ -337,7 +424,7 @@ impl PlinkoRpcClient {
         }
         let url: String = format!("{}{keys_path}", self.origin_url);
         let mut resp = self
-            .http
+            .download_http
             .get(&url)
             .send()
             .await
@@ -375,7 +462,7 @@ impl PlinkoRpcClient {
             self.origin_url, trusted_state.state_epoch
         );
         let mut resp = self
-            .http
+            .download_http
             .get(&url)
             .send()
             .await
@@ -437,6 +524,7 @@ impl PlinkoRpcClient {
                         trusted_mirror,
                         hasher.hasher_id(),
                     )?;
+                    validate_hint_init_budget(&header.params, threads, self.max_hint_init_bytes)?;
                     let expected_db_bytes: usize = header.spec.database_bytes();
                     let expected_digest: [u8; 32] = trusted_mirror
                         .snapshot_digest
@@ -486,7 +574,9 @@ impl PlinkoRpcClient {
     /// Fetches an ordered contiguous delta stream (`PSD1`) for
     /// `GET /pir/v1/tables/{table_name}/{table_epoch}/deltas/{from_state_epoch}..{to_state_epoch}`.
     ///
-    /// Returns [`ClientError::DeltaWindowEvicted`] on `410 Gone`.
+    /// Validates that the decoded frames cover the exact requested
+    /// `(table_epoch, from_state_epoch, to_state_epoch)` range. Returns
+    /// [`ClientError::DeltaWindowEvicted`] on `410 Gone`.
     pub async fn fetch_deltas(
         &self,
         table_name: &str,
@@ -495,12 +585,17 @@ impl PlinkoRpcClient {
         to_state_epoch: u64,
     ) -> Result<Vec<SubtreeEpochUpdate>, ClientError> {
         validate_table_name(table_name)?;
+        if from_state_epoch > to_state_epoch {
+            return Err(ClientError::Wire(WireError::InvalidValue(
+                "delta range from_state_epoch exceeds to_state_epoch",
+            )));
+        }
         let url: String = format!(
             "{}/pir/v1/tables/{table_name}/{table_epoch}/deltas/{from_state_epoch}..{to_state_epoch}",
             self.origin_url
         );
         let mut resp = self
-            .http
+            .download_http
             .get(&url)
             .send()
             .await
@@ -517,10 +612,10 @@ impl PlinkoRpcClient {
             return Err(http_status_error(resp).await);
         }
         let bytes: Vec<u8> = read_bounded_body(&mut resp, MAX_WIRE_DELTA_STREAM_BYTES).await?;
-        Ok(decode_delta_stream_with_limit(
-            &bytes,
-            MAX_WIRE_DELTA_STREAM_BYTES,
-        )?)
+        let updates: Vec<SubtreeEpochUpdate> =
+            decode_delta_stream_with_limit(&bytes, MAX_WIRE_DELTA_STREAM_BYTES)?;
+        validate_delta_stream_range(&updates, table_epoch, from_state_epoch, to_state_epoch)?;
+        Ok(updates)
     }
 
     /// Fetches deltas from `client.state_epoch()` to the last anchor in
@@ -573,7 +668,14 @@ impl PlinkoRpcClient {
     ///
     /// - Returns [`ClientError::Poisoned`] immediately (zero network requests)
     ///   if `client.is_poisoned()` is true.
-    /// - Issues at most one network request (direct HTTP or RFC 9458 OHTTP).
+    /// - Issues at most one query `POST` (direct HTTP or RFC 9458 OHTTP),
+    ///   never following HTTP redirects and with reqwest protocol retries
+    ///   disabled. When [`OhttpKeySource::FetchFromPath`] is used with a cold
+    ///   key cache, an initial `GET` fetches and digest-verifies the OHTTP key
+    ///   configuration before any query `POST` is encapsulated or transmitted.
+    /// - Cancel-safe: dropping the returned future releases an unsent hint
+    ///   reservation or retires a potentially transmitted hint so subsequent
+    ///   delta syncs and checkpoints do not fail with `QueryInFlight`.
     /// - Never auto-retries and never auto-re-runs `HintInit` on verification
     ///   failure (`SubtreeRootMismatch` / `MalformedBucket`), returning
     ///   [`ClientError::PoisonedVerification`] instead.
@@ -589,7 +691,7 @@ impl PlinkoRpcClient {
         }
         validate_table_name(table_name)?;
 
-        let (query, mut pending) = match client
+        let (query, pending) = match client
             .prepare_lookup(smt_key, rng)
             .map_err(ClientError::SubtreeClient)?
         {
@@ -597,73 +699,29 @@ impl PlinkoRpcClient {
             SubtreeLookupPlan::Query { query, pending } => (query, pending),
         };
 
-        let psq1_bytes: Vec<u8> = match encode_subtree_query(&query) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = client.cancel_unsent_lookup(&mut pending);
-                return Err(ClientError::Wire(err));
-            }
-        };
+        let mut pending_guard = PendingLookupGuard::new(client, pending);
+        let psq1_bytes: Vec<u8> = encode_subtree_query(&query)?;
 
         let psa1_bytes: Vec<u8> = match &self.query_transport {
             QueryTransport::Direct => {
-                match self.send_direct_query_once(table_name, &psq1_bytes).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        let _ = client.abort_lookup(&mut pending);
-                        return Err(err);
-                    }
-                }
+                pending_guard.mark_transmitted();
+                self.send_direct_query_once(table_name, &psq1_bytes).await?
             }
             QueryTransport::Ohttp {
                 relay_url,
                 key_source,
             } => {
-                let keys: Vec<u8> = match self.resolve_ohttp_keys(key_source).await {
-                    Ok(k) => k,
-                    Err(err) => {
-                        let _ = client.cancel_unsent_lookup(&mut pending);
-                        return Err(err);
-                    }
-                };
+                let keys: Vec<u8> = self.resolve_ohttp_keys(key_source).await?;
                 let (enc_req, client_resp) =
-                    match encapsulate_query_request(&keys, table_name, &psq1_bytes) {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            let _ = client.cancel_unsent_lookup(&mut pending);
-                            return Err(ClientError::Ohttp(err));
-                        }
-                    };
-                match self.send_ohttp_once(relay_url, enc_req, client_resp).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        let _ = client.abort_lookup(&mut pending);
-                        return Err(err);
-                    }
-                }
+                    encapsulate_query_request(&keys, table_name, &psq1_bytes)?;
+                pending_guard.mark_transmitted();
+                self.send_ohttp_once(relay_url, enc_req, client_resp)
+                    .await?
             }
         };
 
-        let answer = match decode_subtree_answer_with_limit(&psa1_bytes, MAX_WIRE_ANSWER_BYTES) {
-            Ok(ans) => ans,
-            Err(err) => {
-                let _ = client.abort_lookup(&mut pending);
-                return Err(ClientError::Wire(err));
-            }
-        };
-
-        match client.finish_lookup(&mut pending, answer, rng) {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if client.is_poisoned() {
-                    // Selective-failure rule: NEVER retry or re-HintInit.
-                    Err(ClientError::PoisonedVerification(err))
-                } else {
-                    let _ = client.abort_lookup(&mut pending);
-                    Err(ClientError::SubtreeClient(err))
-                }
-            }
-        }
+        let answer = decode_subtree_answer_with_limit(&psa1_bytes, MAX_WIRE_ANSWER_BYTES)?;
+        pending_guard.finish(answer, rng)
     }
 
     async fn send_direct_query_once(
@@ -673,7 +731,7 @@ impl PlinkoRpcClient {
     ) -> Result<Vec<u8>, ClientError> {
         let url: String = format!("{}/pir/v1/tables/{table_name}/query", self.origin_url);
         let mut resp = self
-            .http
+            .query_http
             .post(&url)
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(psq1_bytes.to_vec())
@@ -696,7 +754,7 @@ impl PlinkoRpcClient {
         client_resp: ohttp::ClientResponse,
     ) -> Result<Vec<u8>, ClientError> {
         let mut resp = self
-            .http
+            .query_http
             .post(relay_url)
             .header(CONTENT_TYPE, MEDIA_TYPE_OHTTP_REQ)
             .header(ACCEPT, MEDIA_TYPE_OHTTP_RES)
@@ -753,6 +811,250 @@ impl PlinkoRpcClient {
         *guard = Some(fetched.clone());
         Ok(fetched)
     }
+}
+
+struct PendingLookupGuard<'a, H: SmtHasher> {
+    client: &'a mut SubtreeClient<MultiLevelClient, H>,
+    pending: Option<PendingSubtreeLookup<MultiLevelClient>>,
+    transmitted: bool,
+}
+
+impl<'a, H: SmtHasher> PendingLookupGuard<'a, H> {
+    fn new(
+        client: &'a mut SubtreeClient<MultiLevelClient, H>,
+        pending: PendingSubtreeLookup<MultiLevelClient>,
+    ) -> Self {
+        Self {
+            client,
+            pending: Some(pending),
+            transmitted: false,
+        }
+    }
+
+    fn mark_transmitted(&mut self) {
+        self.transmitted = true;
+    }
+
+    fn finish<R: Rng + ?Sized>(
+        mut self,
+        answer: SubtreeLookupAnswer<MultiLevelAnswer>,
+        rng: &mut R,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let mut pending = self.pending.take().expect("pending lookup present");
+        match self.client.finish_lookup(&mut pending, answer, rng) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if self.client.is_poisoned() {
+                    // Selective-failure rule: NEVER retry or re-HintInit.
+                    Err(ClientError::PoisonedVerification(err))
+                } else {
+                    let _ = self.client.abort_lookup(&mut pending);
+                    Err(ClientError::SubtreeClient(err))
+                }
+            }
+        }
+    }
+}
+
+impl<H: SmtHasher> Drop for PendingLookupGuard<'_, H> {
+    fn drop(&mut self) {
+        if let Some(mut pending) = self.pending.take() {
+            if self.transmitted {
+                let _ = self.client.abort_lookup(&mut pending);
+            } else {
+                let _ = self.client.cancel_unsent_lookup(&mut pending);
+            }
+        }
+    }
+}
+
+fn build_http_client(
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    single_shot_query: bool,
+) -> Result<reqwest::Client, ClientError> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(timeout) = connect_timeout {
+        builder = builder.connect_timeout(timeout);
+    }
+    if let Some(timeout) = read_timeout {
+        builder = builder.read_timeout(timeout);
+    }
+    if single_shot_query {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+    }
+    builder
+        .build()
+        .map_err(|e| ClientError::Transport(e.to_string()))
+}
+
+fn validate_relay_url(relay_url: &str, allow_insecure_loopback: bool) -> Result<(), ClientError> {
+    let parsed: reqwest::Url = reqwest::Url::parse(relay_url).map_err(|e| {
+        ClientError::Ohttp(OhttpError::InvalidMessage(format!(
+            "invalid OHTTP relay_url: {e}"
+        )))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ClientError::Ohttp(OhttpError::InvalidMessage(
+            "OHTTP relay_url must not embed userinfo credentials".to_owned(),
+        )));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(ClientError::Ohttp(OhttpError::InvalidMessage(
+            "OHTTP relay_url must include a host".to_owned(),
+        )));
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if allow_insecure_loopback && is_loopback_host(host) => Ok(()),
+        "http" if allow_insecure_loopback => Err(ClientError::Ohttp(OhttpError::InvalidMessage(
+            "allow_insecure_http_relay_for_tests permits only loopback http:// relay hosts (localhost, 127.0.0.0/8, ::1)"
+                .to_owned(),
+        ))),
+        _ => Err(ClientError::Ohttp(OhttpError::InvalidMessage(
+            "OHTTP relay_url must use https:// (RFC 9458)".to_owned(),
+        ))),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    let bare_v6: &str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(v6) = bare_v6.parse::<Ipv6Addr>() {
+        return v6.is_loopback();
+    }
+    false
+}
+
+fn validate_hint_init_budget(
+    params: &MultiLevelParams,
+    threads: usize,
+    max_hint_init_bytes: usize,
+) -> Result<(), ClientError> {
+    let estimated: usize = estimate_hint_init_bytes(params, threads).ok_or(ClientError::Wire(
+        WireError::BudgetExceeded("snapshot hint allocation estimate overflowed"),
+    ))?;
+    if estimated > max_hint_init_bytes {
+        return Err(ClientError::Wire(WireError::BudgetExceeded(
+            "snapshot hint allocation exceeds max_hint_init_bytes",
+        )));
+    }
+    Ok(())
+}
+
+/// Conservatively estimates the peak heap bytes allocated by
+/// [`VerifiedSubtreeHintBuilder`] across construction, streaming, and
+/// finalization (`into_level_state`) for `params`: per-bucket SMT root buffer,
+/// `MultiLevelHintBuilder` streaming `pending_buf` (`flush_bytes`), hint parity
+/// accumulators, final parity buffers allocated while accumulators are live,
+/// and selector/slot metadata tables, using checked arithmetic.
+fn estimate_hint_init_bytes(params: &MultiLevelParams, threads: usize) -> Option<usize> {
+    const LOCAL_ACCUM_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+    const LOCAL_ACCUM_MAX_WORKERS_BYTES: usize = 128 * 1024 * 1024;
+
+    let expected_bytes: usize = params.num_entries.checked_mul(params.record_size)?;
+    let max_block_size: usize = params.levels.iter().map(|s| s.block_size).max()?;
+    // Matches `MultiLevelHintBuilder::with_chunk_bytes(..., DEFAULT_STREAM_CHUNK_BYTES)`.
+    let pending_buf_bytes: usize = if params.num_entries <= max_block_size {
+        expected_bytes
+    } else {
+        let sb: usize = max_block_size.checked_mul(params.record_size)?;
+        let superblocks_per_chunk: usize = (DEFAULT_STREAM_CHUNK_BYTES / sb).max(1);
+        superblocks_per_chunk.checked_mul(sb).unwrap_or(sb)
+    };
+
+    let words: usize = params.record_size.div_ceil(8);
+    let word_bytes: usize = words.checked_mul(8)?;
+    // Matches `effective_threads(threads, num_blocks)` in `plinko::multilevel`
+    // (treats `threads == 0` as 1 worker).
+    let requested_threads: usize = threads.max(1);
+
+    let mut remaining_local_budget: usize = LOCAL_ACCUM_MAX_WORKERS_BYTES;
+    let mut total: usize = params
+        .num_entries
+        .checked_mul(32)?
+        .checked_add(pending_buf_bytes)?;
+    for spec in &params.levels {
+        let backup_slots: usize = spec.num_backup.checked_mul(2)?;
+        let parity_slots: usize = spec.num_primary.checked_add(backup_slots)?;
+        let level_parity_bytes: usize = parity_slots.checked_mul(word_bytes)?;
+        let workers: usize = requested_threads.min(spec.num_blocks.max(1));
+        let accum_bytes: usize = if spec.backend == LevelBackend::FlatAes
+            && workers > 1
+            && level_parity_bytes <= LOCAL_ACCUM_THRESHOLD_BYTES
+        {
+            let worker_bytes: usize = workers.saturating_mul(level_parity_bytes);
+            if worker_bytes <= remaining_local_budget {
+                remaining_local_budget -= worker_bytes;
+                worker_bytes
+            } else {
+                level_parity_bytes
+            }
+        } else {
+            level_parity_bytes
+        };
+        // Final parity buffers allocated by `into_level_state` while the
+        // accumulator is still live.
+        let final_parity_bytes: usize = parity_slots.checked_mul(params.record_size)?;
+        // Selector (1 B) + primary_meta (4 B) + hint_id_to_slot (4 B per hint).
+        let meta_bytes: usize = spec
+            .num_primary
+            .checked_mul(9)?
+            .checked_add(spec.num_backup.checked_mul(4)?)?;
+        total = total
+            .checked_add(accum_bytes)?
+            .checked_add(final_parity_bytes)?
+            .checked_add(meta_bytes)?;
+    }
+    Some(total)
+}
+
+fn validate_delta_stream_range(
+    updates: &[SubtreeEpochUpdate],
+    expected_table_epoch: u64,
+    from_state_epoch: u64,
+    to_state_epoch: u64,
+) -> Result<(), ClientError> {
+    if from_state_epoch == to_state_epoch {
+        if !updates.is_empty() {
+            return Err(ClientError::MirrorMismatch(
+                "non-empty delta stream returned for empty epoch range",
+            ));
+        }
+        return Ok(());
+    }
+    let Some(first) = updates.first() else {
+        return Err(ClientError::MirrorMismatch(
+            "empty delta stream returned for non-empty epoch range",
+        ));
+    };
+    let last = updates.last().expect("non-empty updates has last element");
+    if first.table_epoch != expected_table_epoch {
+        return Err(ClientError::MirrorMismatch(
+            "delta stream table_epoch does not match request",
+        ));
+    }
+    if first.from_state_epoch != from_state_epoch {
+        return Err(ClientError::MirrorMismatch(
+            "delta stream start state_epoch does not match request",
+        ));
+    }
+    if last.to_state_epoch != to_state_epoch {
+        return Err(ClientError::MirrorMismatch(
+            "delta stream end state_epoch does not match request",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_snapshot_header_against_anchors(

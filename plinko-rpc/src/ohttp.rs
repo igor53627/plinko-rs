@@ -168,13 +168,9 @@ impl OhttpGateway {
             .map_err(|e| OhttpError::Ohttp(e.to_string()))?;
 
         let (inner_status, inner_headers, inner_body) =
-            match decode_and_sanitize_bhttp_request(&plaintext_bhttp) {
+            match decode_and_sanitize_bhttp_request_with_status(&plaintext_bhttp) {
                 Ok(sanitized) => dispatch_sanitized_bhttp_query(rpc_server, &sanitized),
-                Err(msg) => (
-                    StatusCode::BAD_REQUEST,
-                    no_store_headers(),
-                    msg.into_bytes(),
-                ),
+                Err((status, msg)) => (status, no_store_headers(), msg.into_bytes()),
             };
 
         let bhttp_resp: Vec<u8> = encode_bhttp_response(inner_status, &inner_headers, &inner_body)?;
@@ -236,30 +232,51 @@ pub fn encode_minimal_bhttp_query_request(
     Ok(out)
 }
 
-/// Parses a BHTTP request frame and strips every header not in the strict
-/// request allowlist (`content-type`), removing `User-Agent`, `Cookie`,
-/// `Authorization`, request IDs, and forwarding headers.
+/// Parses a BHTTP request frame, rejects `Expect` headers per RFC 9458 Section 5.1,
+/// and strips every header not in the strict request allowlist (`content-type`),
+/// removing `User-Agent`, `Cookie`, `Authorization`, request IDs, and forwarding
+/// headers.
 pub fn decode_and_sanitize_bhttp_request(bytes: &[u8]) -> Result<SanitizedBhttpRequest, String> {
+    decode_and_sanitize_bhttp_request_with_status(bytes).map_err(|(_, msg)| msg)
+}
+
+fn decode_and_sanitize_bhttp_request_with_status(
+    bytes: &[u8],
+) -> Result<SanitizedBhttpRequest, (StatusCode, String)> {
     let mut cursor = Cursor::new(bytes);
-    let msg =
-        BhttpMessage::read_bhttp(&mut cursor).map_err(|e| format!("invalid BHTTP request: {e}"))?;
+    let msg = BhttpMessage::read_bhttp(&mut cursor).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid BHTTP request: {e}"),
+        )
+    })?;
     if !msg.control().is_request() {
-        return Err("expected BHTTP request message".to_owned());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "expected BHTTP request message".to_owned(),
+        ));
     }
     let method: Vec<u8> = msg
         .control()
         .method()
-        .ok_or_else(|| "missing BHTTP method".to_owned())?
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing BHTTP method".to_owned()))?
         .to_vec();
     let path: Vec<u8> = msg
         .control()
         .path()
-        .ok_or_else(|| "missing BHTTP path".to_owned())?
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing BHTTP path".to_owned()))?
         .to_vec();
 
     let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for field in msg.header().fields() {
         let lower_name: Vec<u8> = field.name().iter().map(u8::to_ascii_lowercase).collect();
+        if lower_name == b"expect" {
+            return Err((
+                StatusCode::EXPECTATION_FAILED,
+                "Expect header is not supported in encapsulated OHTTP requests (RFC 9458 Section 5.1)"
+                    .to_owned(),
+            ));
+        }
         if ALLOWED_BHTTP_REQUEST_HEADERS.contains(&lower_name.as_slice()) {
             headers.push((lower_name, field.value().to_vec()));
         }
@@ -477,5 +494,35 @@ mod tests {
             .unwrap();
         let inner = decapsulate_query_response(client_resp, &enc_res).unwrap();
         assert_eq!(inner.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn ohttp_gateway_rejects_expect_100_continue_with_417() {
+        let gateway = OhttpGateway::derive(9, &[0x24u8; 32]).unwrap();
+        let server = PlinkoRpcServer::new();
+
+        let mut req = BhttpMessage::request(
+            b"POST".to_vec(),
+            b"https".to_vec(),
+            b"plinko-rpc".to_vec(),
+            b"/pir/v1/tables/accounts/query".to_vec(),
+        );
+        req.put_header(b"Content-Type", b"application/octet-stream");
+        req.put_header(b"Expect", b"100-continue");
+        req.write_content(b"psq1-bytes");
+        let mut bhttp_bytes = Vec::new();
+        req.write_bhttp(BhttpMode::KnownLength, &mut bhttp_bytes)
+            .unwrap();
+
+        assert!(decode_and_sanitize_bhttp_request(&bhttp_bytes).is_err());
+
+        let client_req =
+            ClientRequest::from_encoded_config_list(gateway.encoded_key_configs()).unwrap();
+        let (enc_req, client_resp) = client_req.encapsulate(&bhttp_bytes).unwrap();
+        let enc_res = gateway
+            .handle_encapsulated_request(&server, &enc_req)
+            .unwrap();
+        let inner = decapsulate_query_response(client_resp, &enc_res).unwrap();
+        assert_eq!(inner.status, StatusCode::EXPECTATION_FAILED);
     }
 }
