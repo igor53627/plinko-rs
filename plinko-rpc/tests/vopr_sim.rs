@@ -27,9 +27,8 @@ use plinko::subtree::wire::{
     encode_subtree_query, encode_table_spec, RpcManifest, SubtreeSnapshotHeader, WireError,
 };
 use plinko::subtree::{
-    decode_and_validate_bucket, prefix_of, Blake3CompactSmt, SlotKeyMode, SubtreeClient,
-    SubtreeClientError, SubtreeMutation, SubtreeTable, SubtreeTableSpec,
-    VerifiedSubtreeHintBuilder,
+    decode_and_validate_bucket, Blake3CompactSmt, SlotKeyMode, SubtreeClient, SubtreeClientError,
+    SubtreeMutation, SubtreeTable, SubtreeTableSpec, VerifiedSubtreeHintBuilder,
 };
 use plinko_rpc::{
     decode_and_sanitize_bhttp_request, encode_minimal_bhttp_query_request, ClientConfig,
@@ -160,15 +159,15 @@ fn make_table(
     make_table_with_cut_depth(CUT_DEPTH, table_epoch, entries)
 }
 
-/// Checks committed values and absences across the entire bounded `keys`
-/// universe directly from the server's committed snapshot (`PSS1` header +
-/// copy-on-write database pages) against the paired KV oracle.
+/// Decodes the complete committed snapshot (`PSS1` header + every bucket in
+/// copy-on-write database pages + `header.overflow`), rejects duplicate keys
+/// across buckets and overflow, and asserts exact KV map equality against the
+/// paired oracle.
 fn assert_committed_kv_matches_oracle(
     handle: &TableHandle<Blake3CompactSmt>,
     expected_kv: &BTreeMap<[u8; 32], Vec<u8>>,
     table_epoch: u64,
     state_epoch: u64,
-    keys: &[[u8; 32]],
     ctx: &str,
 ) {
     let snap = handle
@@ -189,28 +188,40 @@ fn assert_committed_kv_matches_oracle(
     );
 
     let record_size = header.spec.record_size();
+    let num_buckets = header.spec.num_buckets();
+    assert_eq!(
+        db_bytes.len(),
+        num_buckets * record_size,
+        "{ctx}: database byte len mismatch"
+    );
     let hasher = Blake3CompactSmt::new();
-    for key in keys {
-        let got: Option<Vec<u8>> = if let Some(val) = header.overflow.get(key) {
-            Some(val.clone())
-        } else {
-            let bucket_idx = prefix_of(key, header.spec.cut_depth);
-            let start = bucket_idx * record_size;
-            let entries = decode_and_validate_bucket(
-                &header.spec,
-                bucket_idx,
-                &db_bytes[start..start + record_size],
-                &hasher,
-            )
-            .unwrap_or_else(|e| panic!("{ctx}: invalid bucket {bucket_idx}: {e}"));
-            entries.into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
-        };
-        assert_eq!(
-            got.as_ref(),
-            expected_kv.get(key),
-            "{ctx}: committed KV mismatch for key={key:02x?}"
+    let mut actual_kv: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+    for bucket_idx in 0..num_buckets {
+        let start = bucket_idx * record_size;
+        let entries = decode_and_validate_bucket(
+            &header.spec,
+            bucket_idx,
+            &db_bytes[start..start + record_size],
+            &hasher,
+        )
+        .unwrap_or_else(|e| panic!("{ctx}: invalid bucket {bucket_idx}: {e}"));
+        for (k, v) in entries {
+            assert!(
+                actual_kv.insert(k, v).is_none(),
+                "{ctx}: duplicate key {k:02x?} across buckets"
+            );
+        }
+    }
+    for (k, v) in &header.overflow {
+        assert!(
+            actual_kv.insert(*k, v.clone()).is_none(),
+            "{ctx}: duplicate key {k:02x?} in both bucket and overflow"
         );
     }
+    assert_eq!(
+        &actual_kv, expected_kv,
+        "{ctx}: committed snapshot KV map mismatch against oracle"
+    );
 }
 
 fn build_key_universe() -> Vec<[u8; 32]> {
@@ -704,7 +715,6 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                     &oracle.current_kv,
                     oracle.current_table_epoch,
                     oracle.current_state_epoch,
-                    &keys,
                     &ctx,
                 );
             }
@@ -852,7 +862,6 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                     &oracle.current_kv,
                     oracle.current_table_epoch,
                     oracle.current_state_epoch,
-                    &keys,
                     &ctx,
                 );
             }
@@ -972,18 +981,21 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
             6 => {
                 // Fault: bit-flipped answer -> ClientPoisoned invariant check:
                 // 0 auto-retries, 0 auto-re-HintInit, 0 network calls after poison.
-                // Ensure the client is in-window AND has backup budget before arming
-                // the tampering fault so every poison trial exercises PoisonedVerification.
+                // Ensure the client is in-window AND holds a full fresh backup budget
+                // (64 per level, well above worst-case `1 + containing.len()` PromoteOut
+                // refresh cost) before arming the tampering fault so every poison trial
+                // reaches bucket verification and asserts `PoisonedVerification`.
                 if pir.spec().table_epoch != oracle.current_table_epoch
                     || oracle.current_state_epoch.saturating_sub(pir.state_epoch())
                         > retention.max_query_window_epochs as u64
-                    || pir.remaining_queries() == 0
+                    || pir.remaining_queries() < 64
                 {
                     pir = bootstrap_fresh(&direct_rpc, &oracle, &mut seed_counter, true).await;
                 }
-                assert!(
-                    pir.remaining_queries() > 0,
-                    "{ctx}: poison trial requires backup budget"
+                assert_eq!(
+                    pir.remaining_queries(),
+                    64,
+                    "{ctx}: poison trial requires full fresh backup budget"
                 );
                 let q_before = query_hits.load(Ordering::SeqCst);
                 let s_before = snapshot_hits.load(Ordering::SeqCst);
@@ -1124,18 +1136,12 @@ fn vopr_multipage_cow_page_sharing() {
     )
     .unwrap();
 
-    let all_keys: Vec<[u8; 32]> = page0_keys
-        .iter()
-        .chain(high_page_keys.iter())
-        .copied()
-        .collect();
     let initial_snap = handle.snapshot(1, 0).unwrap();
     assert!(
         initial_snap.pages.len() >= 2,
         "multipage fixture must span at least 2 CoW pages, got {}",
         initial_snap.pages.len()
     );
-    let last_page_idx = initial_snap.pages.len() - 1;
 
     for step in 0..10 {
         let prev = handle.snapshot(1, step).unwrap();
@@ -1159,19 +1165,20 @@ fn vopr_multipage_cow_page_sharing() {
 
         assert_eq!(prev.pages.len(), next.pages.len());
         assert!(
-            Arc::ptr_eq(&prev.pages[last_page_idx], &next.pages[last_page_idx]),
-            "step={step}: untouched high page must share Arc across sparse page-0 update"
-        );
-        assert!(
             !Arc::ptr_eq(&prev.pages[0], &next.pages[0]),
             "step={step}: modified page 0 must be copy-on-write replaced"
         );
+        for page_idx in 1..prev.pages.len() {
+            assert!(
+                Arc::ptr_eq(&prev.pages[page_idx], &next.pages[page_idx]),
+                "step={step}: untouched page {page_idx} must share Arc across sparse page-0 update"
+            );
+        }
         assert_committed_kv_matches_oracle(
             &handle,
             &expected_kv,
             1,
             upd.to_state_epoch,
-            &all_keys,
             &format!("multipage step={step}"),
         );
     }
