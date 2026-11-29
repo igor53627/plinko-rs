@@ -19,6 +19,7 @@
 //! sizing, and selective-failure privacy rules.
 
 pub mod client;
+pub mod wire;
 
 use crate::multilevel::{
     MultiLevelClient, MultiLevelError, MultiLevelHintBuilder, MultiLevelParams,
