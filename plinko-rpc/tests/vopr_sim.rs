@@ -16,7 +16,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use plinko::multilevel::{LevelBackend, LevelSpec, MultiLevelClient, MultiLevelParams};
+use plinko::multilevel::{
+    LevelBackend, LevelSpec, MultiLevelClient, MultiLevelError, MultiLevelParams,
+    DEFAULT_STREAM_CHUNK_BYTES,
+};
 use plinko::subtree::wire::{
     decode_delta_stream, decode_epoch_update, decode_multilevel_answer, decode_multilevel_query,
     decode_subtree_answer, decode_subtree_query, decode_table_spec, encode_delta_stream,
@@ -24,7 +27,8 @@ use plinko::subtree::wire::{
     encode_subtree_query, encode_table_spec, RpcManifest, SubtreeSnapshotHeader, WireError,
 };
 use plinko::subtree::{
-    Blake3CompactSmt, SlotKeyMode, SubtreeClient, SubtreeMutation, SubtreeTable, SubtreeTableSpec,
+    decode_and_validate_bucket, prefix_of, Blake3CompactSmt, SlotKeyMode, SubtreeClient,
+    SubtreeClientError, SubtreeMutation, SubtreeTable, SubtreeTableSpec,
     VerifiedSubtreeHintBuilder,
 };
 use plinko_rpc::{
@@ -110,12 +114,13 @@ async fn spawn_router(router: Router) -> SocketAddr {
     addr
 }
 
-fn make_table(
+fn make_table_with_cut_depth(
+    cut_depth: u8,
     table_epoch: u64,
     entries: Vec<([u8; 32], Vec<u8>)>,
 ) -> (SubtreeTable<Blake3CompactSmt>, MultiLevelParams) {
     let spec = SubtreeTableSpec::new(
-        CUT_DEPTH,
+        cut_depth,
         BUCKET_CAPACITY,
         VALUE_SIZE,
         SlotKeyMode::StoredKey,
@@ -146,6 +151,66 @@ fn make_table(
     .unwrap();
     let (table, _) = SubtreeTable::build(spec, Blake3CompactSmt::new(), entries).unwrap();
     (table, params)
+}
+
+fn make_table(
+    table_epoch: u64,
+    entries: Vec<([u8; 32], Vec<u8>)>,
+) -> (SubtreeTable<Blake3CompactSmt>, MultiLevelParams) {
+    make_table_with_cut_depth(CUT_DEPTH, table_epoch, entries)
+}
+
+/// Checks committed values and absences across the entire bounded `keys`
+/// universe directly from the server's committed snapshot (`PSS1` header +
+/// copy-on-write database pages) against the paired KV oracle.
+fn assert_committed_kv_matches_oracle(
+    handle: &TableHandle<Blake3CompactSmt>,
+    expected_kv: &BTreeMap<[u8; 32], Vec<u8>>,
+    table_epoch: u64,
+    state_epoch: u64,
+    keys: &[[u8; 32]],
+    ctx: &str,
+) {
+    let snap = handle
+        .snapshot(table_epoch, state_epoch)
+        .unwrap_or_else(|| {
+            panic!("{ctx}: missing committed snapshot ({table_epoch}, {state_epoch})")
+        });
+    let header = SubtreeSnapshotHeader::decode(&snap.header)
+        .unwrap_or_else(|e| panic!("{ctx}: invalid PSS1 header: {e}"));
+    let mut db_bytes = Vec::with_capacity(snap.database_len);
+    for page in snap.pages.iter() {
+        db_bytes.extend_from_slice(page);
+    }
+    assert_eq!(
+        db_bytes.len(),
+        snap.database_len,
+        "{ctx}: page concat len mismatch"
+    );
+
+    let record_size = header.spec.record_size();
+    let hasher = Blake3CompactSmt::new();
+    for key in keys {
+        let got: Option<Vec<u8>> = if let Some(val) = header.overflow.get(key) {
+            Some(val.clone())
+        } else {
+            let bucket_idx = prefix_of(key, header.spec.cut_depth);
+            let start = bucket_idx * record_size;
+            let entries = decode_and_validate_bucket(
+                &header.spec,
+                bucket_idx,
+                &db_bytes[start..start + record_size],
+                &hasher,
+            )
+            .unwrap_or_else(|e| panic!("{ctx}: invalid bucket {bucket_idx}: {e}"));
+            entries.into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        };
+        assert_eq!(
+            got.as_ref(),
+            expected_kv.get(key),
+            "{ctx}: committed KV mismatch for key={key:02x?}"
+        );
+    }
 }
 
 fn build_key_universe() -> Vec<[u8; 32]> {
@@ -634,6 +699,14 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                 );
                 assert_eq!(handle.state_epoch(), oracle.current_state_epoch, "{ctx}");
                 assert_eq!(handle.table_epoch(), oracle.current_table_epoch, "{ctx}");
+                assert_committed_kv_matches_oracle(
+                    &handle,
+                    &oracle.current_kv,
+                    oracle.current_table_epoch,
+                    oracle.current_state_epoch,
+                    &keys,
+                    &ctx,
+                );
             }
             1 => {
                 // Online PIR query (randomly Direct or OHTTP) checked against paired oracle
@@ -649,11 +722,18 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                         <= retention.max_query_window_epochs as u64;
 
                 let res = rpc.query_key(&mut pir, "accounts", &key, &mut rng).await;
+                assert_eq!(
+                    pir.queries_in_flight(),
+                    0,
+                    "{ctx}: leaked QueryInFlight after query_key"
+                );
                 if in_window {
                     let expected = oracle.at(client_te, client_se).kv.get(&key).cloned();
                     match res {
                         Ok(got) => assert_eq!(got, expected, "{ctx} key={key:02x?}"),
-                        Err(ClientError::SubtreeClient(_)) => {
+                        Err(ClientError::SubtreeClient(SubtreeClientError::Backend(
+                            MultiLevelError::BackupExhausted { .. },
+                        ))) => {
                             // Backup hints exhausted after many queries: re-bootstrap cleanly.
                             pir = bootstrap_fresh(rpc, &oracle, &mut seed_counter, true).await;
                         }
@@ -767,6 +847,14 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                 let new_digest = new_t.snapshot_digest();
                 handle.rebuild(new_t, new_p).expect(&ctx);
                 oracle.record_rebuild(next_te, new_kv, new_root, new_be, new_digest);
+                assert_committed_kv_matches_oracle(
+                    &handle,
+                    &oracle.current_kv,
+                    oracle.current_table_epoch,
+                    oracle.current_state_epoch,
+                    &keys,
+                    &ctx,
+                );
             }
             4 => {
                 // Fault: mid-flight cancellation AFTER proxy acknowledges entering stall.
@@ -795,6 +883,11 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                 }
                 proxy_state.set_fault(FaultMode::None);
 
+                assert_eq!(
+                    cancel_pir.queries_in_flight(),
+                    0,
+                    "{ctx}: leaked QueryInFlight after mid-flight cancel"
+                );
                 assert!(
                     cancel_pir.to_bytes().is_ok(),
                     "{ctx}: checkpoint failed after cancel (leaked QueryInFlight)"
@@ -805,6 +898,11 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                     .unwrap_or_else(|e| {
                         panic!("{ctx}: post-cancel query failed on same client: {e}")
                     });
+                assert_eq!(
+                    cancel_pir.queries_in_flight(),
+                    0,
+                    "{ctx}: leaked QueryInFlight after post-cancel lookup"
+                );
                 let exp = oracle
                     .at(oracle.current_table_epoch, oracle.current_state_epoch)
                     .kv
@@ -832,6 +930,11 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                     assert!(
                         matches!(err, ClientError::HttpStatus { status: 307, .. }),
                         "{ctx}: expected HTTP 307, got {err:?}"
+                    );
+                    assert_eq!(
+                        redir_pir.queries_in_flight(),
+                        0,
+                        "{ctx}: leaked QueryInFlight after HTTP 307"
                     );
                     assert_eq!(
                         redirect_trap_hits.load(Ordering::SeqCst),
@@ -869,12 +972,19 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
             6 => {
                 // Fault: bit-flipped answer -> ClientPoisoned invariant check:
                 // 0 auto-retries, 0 auto-re-HintInit, 0 network calls after poison.
+                // Ensure the client is in-window AND has backup budget before arming
+                // the tampering fault so every poison trial exercises PoisonedVerification.
                 if pir.spec().table_epoch != oracle.current_table_epoch
                     || oracle.current_state_epoch.saturating_sub(pir.state_epoch())
                         > retention.max_query_window_epochs as u64
+                    || pir.remaining_queries() == 0
                 {
                     pir = bootstrap_fresh(&direct_rpc, &oracle, &mut seed_counter, true).await;
                 }
+                assert!(
+                    pir.remaining_queries() > 0,
+                    "{ctx}: poison trial requires backup budget"
+                );
                 let q_before = query_hits.load(Ordering::SeqCst);
                 let s_before = snapshot_hits.load(Ordering::SeqCst);
                 let d_before = delta_hits.load(Ordering::SeqCst);
@@ -884,13 +994,14 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                     .query_key(&mut pir, "accounts", &key, &mut rng)
                     .await;
                 proxy_state.set_fault(FaultMode::None);
-                if matches!(res, Err(ClientError::SubtreeClient(_))) {
-                    pir = bootstrap_fresh(&direct_rpc, &oracle, &mut seed_counter, true).await;
-                    continue;
-                }
                 assert!(
                     matches!(res, Err(ClientError::PoisonedVerification(_))),
                     "{ctx}: expected PoisonedVerification, got {res:?}"
+                );
+                assert_eq!(
+                    pir.queries_in_flight(),
+                    0,
+                    "{ctx}: leaked QueryInFlight after poison"
                 );
                 assert!(pir.is_poisoned(), "{ctx}");
                 assert_eq!(query_hits.load(Ordering::SeqCst), q_before + 1, "{ctx}");
@@ -921,6 +1032,7 @@ async fn run_vopr_simulation(seed: u64, profile: SwarmProfile, steps: usize) {
                         .await,
                     Err(ClientError::Poisoned)
                 ));
+                assert_eq!(pir.queries_in_flight(), 0, "{ctx}");
                 assert_eq!(query_hits.load(Ordering::SeqCst), q_before + 1, "{ctx}");
                 assert_eq!(snapshot_hits.load(Ordering::SeqCst), s_before, "{ctx}");
                 assert_eq!(delta_hits.load(Ordering::SeqCst), d_before, "{ctx}");
@@ -965,6 +1077,103 @@ async fn vopr_swarm_deterministic_simulation() {
         for profile in profiles {
             run_vopr_simulation(seed, profile, 40).await;
         }
+    }
+}
+
+#[test]
+fn vopr_multipage_cow_page_sharing() {
+    // cut_depth = 12 => 4096 buckets * 226 B = 925,696 B => 4 CoW pages of 256 KiB.
+    const MULTIPAGE_CUT_DEPTH: u8 = 12;
+    let mut rng = ChaCha20Rng::seed_from_u64(0xC0FF_EE01);
+
+    let mut page0_keys = Vec::new();
+    for i in 0u8..8 {
+        let mut k = [0u8; 32];
+        k[0] = 0x00;
+        k[1] = i << 4;
+        k[31] = i + 1;
+        page0_keys.push(k);
+    }
+    let mut high_page_keys = Vec::new();
+    for i in 0u8..8 {
+        let mut k = [0u8; 32];
+        k[0] = 0xF0;
+        k[1] = i << 4;
+        k[31] = 0x80 + i;
+        high_page_keys.push(k);
+    }
+
+    let mut expected_kv = BTreeMap::new();
+    for &k in page0_keys.iter().chain(high_page_keys.iter()) {
+        let mut v = vec![0u8; VALUE_SIZE];
+        rng.fill(&mut v[..]);
+        expected_kv.insert(k, v);
+    }
+    let init_entries: Vec<([u8; 32], Vec<u8>)> =
+        expected_kv.iter().map(|(k, v)| (*k, v.clone())).collect();
+    let (table, params) = make_table_with_cut_depth(MULTIPAGE_CUT_DEPTH, 1, init_entries);
+    let handle = TableHandle::new(
+        "multipage",
+        table,
+        params,
+        RetentionConfig {
+            max_delta_epochs: 16,
+            max_query_window_epochs: 8,
+            max_retained_snapshots: 8,
+        },
+    )
+    .unwrap();
+
+    let all_keys: Vec<[u8; 32]> = page0_keys
+        .iter()
+        .chain(high_page_keys.iter())
+        .copied()
+        .collect();
+    let initial_snap = handle.snapshot(1, 0).unwrap();
+    assert!(
+        initial_snap.pages.len() >= 2,
+        "multipage fixture must span at least 2 CoW pages, got {}",
+        initial_snap.pages.len()
+    );
+    let last_page_idx = initial_snap.pages.len() - 1;
+
+    for step in 0..10 {
+        let prev = handle.snapshot(1, step).unwrap();
+        let target_key = page0_keys[rng.gen_range(0..page0_keys.len())];
+        let mutation = if rng.gen_bool(0.25) {
+            expected_kv.remove(&target_key);
+            SubtreeMutation::Delete {
+                smt_key: target_key,
+            }
+        } else {
+            let mut v = vec![0u8; VALUE_SIZE];
+            rng.fill(&mut v[..]);
+            expected_kv.insert(target_key, v.clone());
+            SubtreeMutation::Upsert {
+                smt_key: target_key,
+                value: v,
+            }
+        };
+        let upd = handle.apply_batch(&[mutation]).unwrap();
+        let next = handle.snapshot(1, upd.to_state_epoch).unwrap();
+
+        assert_eq!(prev.pages.len(), next.pages.len());
+        assert!(
+            Arc::ptr_eq(&prev.pages[last_page_idx], &next.pages[last_page_idx]),
+            "step={step}: untouched high page must share Arc across sparse page-0 update"
+        );
+        assert!(
+            !Arc::ptr_eq(&prev.pages[0], &next.pages[0]),
+            "step={step}: modified page 0 must be copy-on-write replaced"
+        );
+        assert_committed_kv_matches_oracle(
+            &handle,
+            &expected_kv,
+            1,
+            upd.to_state_epoch,
+            &all_keys,
+            &format!("multipage step={step}"),
+        );
     }
 }
 
@@ -1021,64 +1230,82 @@ async fn negative_space_exact_boundaries() {
     let h_delta_plus = h_delta.with_max_delta_stream_bytes(exact_len + 1);
     assert_eq!(h_delta_plus.deltas_wire(1, 0, 1).unwrap().len(), exact_len);
 
-    // 3. Snapshot header exact byte boundary on apply_batch and rebuild:
-    //    exact_with_1_overflow - 1 (atomic reject), exact_with_1_overflow (pass).
+    // 3. Snapshot header exact byte boundary on apply_batch and rebuild using
+    //    isolated fixtures: L - 1 (atomic reject), L (pass), L + 1 (pass).
     let mut fill_entries = Vec::new();
     for i in 0u8..4 {
         let mut k = [0u8; 32];
         k[31] = i + 1;
         fill_entries.push((k, vec![0x30 + i; VALUE_SIZE]));
     }
-    let (t_ov, p_ov) = make_table(1, fill_entries.clone());
-    let h_ov = TableHandle::new("ov", t_ov, p_ov, RetentionConfig::default()).unwrap();
-    let base_hdr_len = h_ov.snapshot(1, 0).unwrap().header.len();
+    let (t_base, p_base) = make_table(1, fill_entries.clone());
+    let base_hdr_len = TableHandle::new("ov", t_base, p_base, RetentionConfig::default())
+        .unwrap()
+        .snapshot(1, 0)
+        .unwrap()
+        .header
+        .len();
     let exact_1_ov_hdr_len = base_hdr_len + 32 + VALUE_SIZE;
     let mut k_ov = [0u8; 32];
     k_ov[31] = 5;
-
-    let h_ov_tight = h_ov
-        .clone()
-        .with_max_snapshot_header_bytes(exact_1_ov_hdr_len - 1);
-    assert!(matches!(
-        h_ov_tight.apply_batch(&[SubtreeMutation::Upsert {
-            smt_key: k_ov,
-            value: vec![0x99; VALUE_SIZE],
-        }]),
-        Err(StoreError::Wire(WireError::BudgetExceeded(_)))
-    ));
-    assert_eq!(h_ov_tight.state_epoch(), 0);
-
-    // Rebuild also enforces cap under write lock.
-    let mut ov_entries = fill_entries;
+    let mut ov_entries = fill_entries.clone();
     ov_entries.push((k_ov, vec![0x99; VALUE_SIZE]));
-    let (t_reb, p_reb) = make_table(2, ov_entries.clone());
-    assert!(matches!(
-        h_ov_tight.rebuild(t_reb, p_reb),
-        Err(StoreError::Wire(WireError::BudgetExceeded(_)))
-    ));
-    assert_eq!(h_ov_tight.table_epoch(), 1);
 
-    let h_ov_exact = h_ov.with_max_snapshot_header_bytes(exact_1_ov_hdr_len);
-    h_ov_exact
-        .apply_batch(&[SubtreeMutation::Upsert {
+    for (cap, should_accept) in [
+        (exact_1_ov_hdr_len - 1, false),
+        (exact_1_ov_hdr_len, true),
+        (exact_1_ov_hdr_len + 1, true),
+    ] {
+        // Isolated apply_batch fixture.
+        let (t_b, p_b) = make_table(1, fill_entries.clone());
+        let h_b = TableHandle::new("ov_batch", t_b, p_b, RetentionConfig::default())
+            .unwrap()
+            .with_max_snapshot_header_bytes(cap);
+        let batch_res = h_b.apply_batch(&[SubtreeMutation::Upsert {
             smt_key: k_ov,
             value: vec![0x99; VALUE_SIZE],
-        }])
-        .unwrap();
-    assert_eq!(h_ov_exact.state_epoch(), 1);
-    assert_eq!(
-        h_ov_exact.snapshot(1, 1).unwrap().header.len(),
-        exact_1_ov_hdr_len
-    );
+        }]);
+        if should_accept {
+            batch_res.unwrap_or_else(|e| panic!("apply_batch cap={cap} should pass: {e:?}"));
+            assert_eq!(h_b.state_epoch(), 1);
+            assert_eq!(h_b.snapshot(1, 1).unwrap().header.len(), exact_1_ov_hdr_len);
+        } else {
+            assert!(matches!(
+                batch_res,
+                Err(StoreError::Wire(WireError::BudgetExceeded(_)))
+            ));
+            assert_eq!(h_b.state_epoch(), 0);
+        }
 
-    // 4. Query window and delta retention exact boundaries (window = 2, delta = 3).
+        // Isolated rebuild fixture.
+        let (t_r0, p_r0) = make_table(1, fill_entries.clone());
+        let h_r = TableHandle::new("ov_rebuild", t_r0, p_r0, RetentionConfig::default())
+            .unwrap()
+            .with_max_snapshot_header_bytes(cap);
+        let (t_r1, p_r1) = make_table(2, ov_entries.clone());
+        let reb_res = h_r.rebuild(t_r1, p_r1);
+        if should_accept {
+            reb_res.unwrap_or_else(|e| panic!("rebuild cap={cap} should pass: {e:?}"));
+            assert_eq!(h_r.table_epoch(), 2);
+            assert_eq!(h_r.snapshot(2, 0).unwrap().header.len(), exact_1_ov_hdr_len);
+        } else {
+            assert!(matches!(
+                reb_res,
+                Err(StoreError::Wire(WireError::BudgetExceeded(_)))
+            ));
+            assert_eq!(h_r.table_epoch(), 1);
+        }
+    }
+
+    // 4. Query window and delta retention exact boundaries (window = 2, delta = 3),
+    //    covering limit - 1, limit, and limit + 1 for both.
     let (t_win, p_win) = make_table(1, vec![(k0, vec![0x01; VALUE_SIZE])]);
     let root0 = t_win.root();
     let digest0 = t_win.snapshot_digest();
     let h_win = TableHandle::new(
         "win",
         t_win,
-        p_win,
+        p_win.clone(),
         RetentionConfig {
             max_delta_epochs: 3,
             max_query_window_epochs: 2,
@@ -1110,16 +1337,14 @@ async fn negative_space_exact_boundaries() {
         .await
         .unwrap();
 
-    // Advance 2 epochs -> epoch 0 is at exact query window boundary (2/2) -> succeeds.
+    // Advance 1 epoch -> lag 1 (window - 1 = 1/2) -> succeeds.
     let mut rng = ChaCha20Rng::seed_from_u64(0x9999);
-    for v in [0x02u8, 0x03u8] {
-        h_win
-            .apply_batch(&[SubtreeMutation::Upsert {
-                smt_key: k0,
-                value: vec![v; VALUE_SIZE],
-            }])
-            .unwrap();
-    }
+    h_win
+        .apply_batch(&[SubtreeMutation::Upsert {
+            smt_key: k0,
+            value: vec![0x02; VALUE_SIZE],
+        }])
+        .unwrap();
     assert_eq!(
         rpc.query_key(&mut pir0, "win", &k0, &mut rng)
             .await
@@ -1127,7 +1352,22 @@ async fn negative_space_exact_boundaries() {
         Some(vec![0x01; VALUE_SIZE])
     );
 
-    // Advance 1 more epoch (total 3 behind) -> window + 1 -> 410 Gone, while delta 0..3 still OK!
+    // Advance 2nd epoch -> lag 2 (exact window boundary 2/2) -> succeeds.
+    h_win
+        .apply_batch(&[SubtreeMutation::Upsert {
+            smt_key: k0,
+            value: vec![0x03; VALUE_SIZE],
+        }])
+        .unwrap();
+    assert_eq!(
+        rpc.query_key(&mut pir0, "win", &k0, &mut rng)
+            .await
+            .unwrap(),
+        Some(vec![0x01; VALUE_SIZE])
+    );
+
+    // Advance 3rd epoch -> lag 3 (window + 1) -> 410 Gone, while delta spans
+    // 2 (delta_window - 1) and 3 (exact delta_window) at head epoch 3 both succeed.
     h_win
         .apply_batch(&[SubtreeMutation::Upsert {
             smt_key: k0,
@@ -1141,9 +1381,11 @@ async fn negative_space_exact_boundaries() {
             current_state_epoch: Some(3),
         })
     ));
+    assert_eq!(pir0.queries_in_flight(), 0);
+    assert_eq!(rpc.fetch_deltas("win", 1, 1, 3).await.unwrap().len(), 2);
     assert_eq!(rpc.fetch_deltas("win", 1, 0, 3).await.unwrap().len(), 3);
 
-    // Advance 1 more epoch (total 4, max_delta_epochs = 3) -> delta 0..4 evicted -> 410 Gone.
+    // Advance 4th epoch -> span 4 (delta_window + 1) evicted -> 410 Gone.
     h_win
         .apply_batch(&[SubtreeMutation::Upsert {
             smt_key: k0,
@@ -1159,37 +1401,94 @@ async fn negative_space_exact_boundaries() {
     ));
     assert_eq!(rpc.fetch_deltas("win", 1, 1, 4).await.unwrap().len(), 3);
 
-    // 5. HintInit memory budget equivalence for threads=0 vs threads=1:
-    //    both must pass at identical budget and reject below it.
-    let tiny_rpc = PlinkoRpcClient::new(
-        ClientConfig::direct(&url).with_max_hint_init_bytes(1024), // strictly below snapshot peak
-    )
-    .unwrap();
+    // 5. HintInit memory budget exact threshold for threads=0 vs threads=1:
+    //    compute independent 1-worker peak L from `p_win` and require reject at L - 1
+    //    and accept at both L and L + 1 for each worker count (and reject for threads=2 at L).
+    let max_block = p_win.levels.iter().map(|s| s.block_size).max().unwrap();
+    let superblock_bytes = max_block * p_win.record_size;
+    let pending_buf_bytes =
+        ((DEFAULT_STREAM_CHUNK_BYTES / superblock_bytes).max(1)) * superblock_bytes;
+    let word_bytes = p_win.record_size.div_ceil(8) * 8;
+    let level_total: usize = p_win
+        .levels
+        .iter()
+        .map(|s| {
+            let slots = s.num_primary + 2 * s.num_backup;
+            let accum = slots * word_bytes;
+            let final_parities = slots * p_win.record_size;
+            let meta = s.num_primary * 9 + s.num_backup * 4;
+            accum + final_parities + meta
+        })
+        .sum();
+    let hint_threshold_l = p_win.num_entries * 32 + pending_buf_bytes + level_total;
+
+    let anchor_state = TrustedStateAnchor {
+        state_epoch: 4,
+        root: h_win.current_root(),
+    };
+    let anchor_mirror = TrustedMirrorAnchor {
+        backend_epoch: h_win.backend_epoch(),
+        snapshot_digest: Some(h_win.snapshot_digest()),
+    };
+
     for threads in [0usize, 1usize] {
-        let err = tiny_rpc
-            .bootstrap_table(
-                "win",
-                1,
-                TrustedStateAnchor {
-                    state_epoch: 4,
-                    root: h_win.current_root(),
-                },
-                TrustedMirrorAnchor {
-                    backend_epoch: h_win.backend_epoch(),
-                    snapshot_digest: Some(h_win.snapshot_digest()),
-                },
-                Blake3CompactSmt::new(),
-                &[0x34u8; 32],
-                threads,
-            )
-            .await
-            .err()
-            .expect("tiny hint budget must reject");
-        assert!(matches!(
-            err,
-            ClientError::Wire(WireError::BudgetExceeded(_))
-        ));
+        for (budget, should_accept) in [
+            (hint_threshold_l - 1, false),
+            (hint_threshold_l, true),
+            (hint_threshold_l + 1, true),
+        ] {
+            let budgeted_rpc =
+                PlinkoRpcClient::new(ClientConfig::direct(&url).with_max_hint_init_bytes(budget))
+                    .unwrap();
+            let res = budgeted_rpc
+                .bootstrap_table(
+                    "win",
+                    1,
+                    anchor_state,
+                    anchor_mirror,
+                    Blake3CompactSmt::new(),
+                    &[0x34u8; 32],
+                    threads,
+                )
+                .await;
+            if should_accept {
+                let c = res.unwrap_or_else(|e| {
+                    panic!("threads={threads} budget={budget} should pass: {e}")
+                });
+                assert_eq!(c.state_epoch(), 4);
+            } else {
+                let err = res
+                    .err()
+                    .unwrap_or_else(|| panic!("threads={threads} budget={budget} must reject"));
+                assert!(matches!(
+                    err,
+                    ClientError::Wire(WireError::BudgetExceeded(_))
+                ));
+            }
+        }
     }
+
+    // Sanity check: 2 workers allocate extra per-worker accumulators and MUST reject at L.
+    let two_worker_rpc =
+        PlinkoRpcClient::new(ClientConfig::direct(&url).with_max_hint_init_bytes(hint_threshold_l))
+            .unwrap();
+    let two_worker_err = two_worker_rpc
+        .bootstrap_table(
+            "win",
+            1,
+            anchor_state,
+            anchor_mirror,
+            Blake3CompactSmt::new(),
+            &[0x34u8; 32],
+            2,
+        )
+        .await
+        .err()
+        .expect("threads=2 must exceed 1-worker threshold L");
+    assert!(matches!(
+        two_worker_err,
+        ClientError::Wire(WireError::BudgetExceeded(_))
+    ));
 }
 
 #[test]
