@@ -33,7 +33,7 @@ const MAGIC: &[u8; 8] = b"PLNKMLH1";
 const FORMAT_VERSION: u32 = 1;
 
 /// Maximum levels accepted when decoding a serialized hint set.
-const MAX_LEVELS: usize = 16;
+pub(crate) const MAX_LEVELS: usize = 16;
 
 /// Default maximum decoded byte budget accepted by [`MultiLevelClient::read_hints`]
 /// (512 MiB) to bound memory allocation on untrusted checkpoints.

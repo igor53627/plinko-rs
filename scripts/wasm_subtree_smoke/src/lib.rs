@@ -13,10 +13,16 @@ use plinko::protocol::{
     Client as ProtocolClient, ProtocolParams, Response as ProtocolResponse,
     Server as ProtocolServer,
 };
+use plinko::subtree::wire::{
+    decode_delta_stream, decode_epoch_update, decode_multilevel_params, decode_subtree_answer,
+    decode_subtree_query, decode_table_spec, encode_delta_stream, encode_epoch_update,
+    encode_multilevel_params, encode_subtree_answer, encode_subtree_query, encode_table_spec,
+    RpcManifest, SubtreeSnapshotHeader, TableManifestEntry, MAX_WIRE_SNAPSHOT_HEADER_BYTES,
+};
 use plinko::subtree::{
-    Blake3CompactSmt, Blake3Smt, Keccak256Smt, SlotKeyMode, SubtreeClient, SubtreeClientError,
-    SubtreeError, SubtreeLookupAnswer, SubtreeLookupPlan, SubtreeMutation, SubtreeTable,
-    SubtreeTableSpec, VerifiedSubtreeHintBuilder,
+    Blake3CompactSmt, Blake3Smt, Keccak256Smt, SlotKeyMode, SmtHasher, SubtreeClient,
+    SubtreeClientError, SubtreeError, SubtreeLookupAnswer, SubtreeLookupPlan, SubtreeMutation,
+    SubtreeTable, SubtreeTableSpec, VerifiedSubtreeHintBuilder,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -63,21 +69,68 @@ fn run_multilevel_subtree_smoke() -> Result<(), i32> {
     .map_err(|_| -5)?;
     let seed = [0x42u8; 32];
 
-    // 1. Streaming verified HintInit in unaligned chunks inside zero-import WASM.
+    // 1. Streaming verified HintInit via PSS1 SubtreeSnapshotHeader + unaligned chunks
+    //    inside zero-import WASM, plus standalone spec/params/manifest wire round-trips.
+    let spec_wire = encode_table_spec(&spec).map_err(|_| -60)?;
+    if decode_table_spec(&spec_wire).map_err(|_| -61)? != spec {
+        return Err(-62);
+    }
+    let params_wire = encode_multilevel_params(&ml_params).map_err(|_| -63)?;
+    if decode_multilevel_params(&params_wire).map_err(|_| -64)? != ml_params {
+        return Err(-65);
+    }
+    let manifest = RpcManifest {
+        ohttp_keys_path: "/pir/v1/ohttp-keys".to_owned(),
+        ohttp_gateway_path: "/pir/v1/ohttp".to_owned(),
+        tables: vec![TableManifestEntry {
+            name: "accounts".to_owned(),
+            spec: spec.clone(),
+            params: ml_params.clone(),
+            hasher_id: hasher.hasher_id(),
+            state_epoch: table.state_epoch(),
+            backend_epoch: table.backend_epoch(),
+            oldest_delta_from_epoch: 0,
+            snapshot_digest: table.snapshot_digest(),
+        }],
+    };
+    let manifest_wire = manifest.encode().map_err(|_| -66)?;
+    if RpcManifest::decode(&manifest_wire).map_err(|_| -67)? != manifest {
+        return Err(-68);
+    }
+
+    let snap_header = SubtreeSnapshotHeader {
+        spec: spec.clone(),
+        params: ml_params.clone(),
+        hasher_id: hasher.hasher_id(),
+        state_epoch: table.state_epoch(),
+        backend_epoch: table.backend_epoch(),
+        snapshot_digest: table.snapshot_digest(),
+        overflow: table.overflow().clone(),
+    };
+    let mut snap_stream = snap_header.encode().map_err(|_| -69)?;
+    snap_stream.extend_from_slice(table.database());
+    let mut snap_cursor: &[u8] = &snap_stream;
+    let decoded_hdr =
+        SubtreeSnapshotHeader::read_from(&mut snap_cursor, MAX_WIRE_SNAPSHOT_HEADER_BYTES)
+            .map_err(|_| -70)?;
+    if decoded_hdr != snap_header {
+        return Err(-71);
+    }
+
     let mut builder = VerifiedSubtreeHintBuilder::new(
-        spec.clone(),
-        ml_params.clone(),
+        decoded_hdr.spec,
+        decoded_hdr.params,
         &seed,
         4,
         hasher.clone(),
         table.root(),
-        Some(table.snapshot_digest()),
-        table.state_epoch(),
-        table.backend_epoch(),
-        table.overflow().clone(),
+        Some(decoded_hdr.snapshot_digest),
+        decoded_hdr.state_epoch,
+        decoded_hdr.backend_epoch,
+        decoded_hdr.overflow,
     )
     .map_err(|_| -6)?;
-    for chunk in table.database().chunks(251) {
+    for chunk in snap_cursor.chunks(251) {
         builder.push_bytes(chunk).map_err(|_| -7)?;
     }
     let mut client: SubtreeClient<MultiLevelClient, Blake3CompactSmt> =
@@ -90,7 +143,7 @@ fn run_multilevel_subtree_smoke() -> Result<(), i32> {
     let mut rng = ChaCha20Rng::seed_from_u64(0x2026_5370);
     let mut srv_epoch: u64 = 0;
 
-    // 2. Cold hit + LocalHit repeat + proven non-membership.
+    // 2. Cold hit (through PSQ1/PSA1 binary wire codecs) + LocalHit repeat + proven non-membership.
     let k0 = initial[0].0;
     let SubtreeLookupPlan::Query {
         query: q0,
@@ -99,18 +152,19 @@ fn run_multilevel_subtree_smoke() -> Result<(), i32> {
     else {
         return Err(-10);
     };
-    let a0 = MultiLevelServer::answer(table.database(), &ml_params, &q0.query, srv_epoch)
+    let q0_wire = encode_subtree_query(&q0).map_err(|_| -72)?;
+    let q0_dec = decode_subtree_query(&q0_wire).map_err(|_| -73)?;
+    let a0 = MultiLevelServer::answer(table.database(), &ml_params, &q0_dec.query, srv_epoch)
         .map_err(|_| -11)?;
+    let a0_wire = encode_subtree_answer(&SubtreeLookupAnswer {
+        table_epoch: spec.table_epoch,
+        state_epoch: table.state_epoch(),
+        answer: a0,
+    })
+    .map_err(|_| -74)?;
+    let a0_dec = decode_subtree_answer(&a0_wire).map_err(|_| -75)?;
     let got0 = client
-        .finish_lookup(
-            &mut p0,
-            SubtreeLookupAnswer {
-                table_epoch: spec.table_epoch,
-                state_epoch: table.state_epoch(),
-                answer: a0,
-            },
-            &mut rng,
-        )
+        .finish_lookup(&mut p0, a0_dec, &mut rng)
         .map_err(|_| -12)?;
     if got0.as_deref() != Some(initial[0].1.as_slice()) {
         return Err(-13);
@@ -168,9 +222,18 @@ fn run_multilevel_subtree_smoke() -> Result<(), i32> {
         srv_epoch += 1;
     }
 
+    // Round-trip update through PSU1 and PSD1 wire codecs before applying.
+    let upd_wire = encode_epoch_update(&update).map_err(|_| -76)?;
+    let upd_dec = decode_epoch_update(&upd_wire).map_err(|_| -77)?;
+    let stream_wire = encode_delta_stream(&[upd_dec]).map_err(|_| -78)?;
+    let stream_dec = decode_delta_stream(&stream_wire).map_err(|_| -79)?;
+    if stream_dec.len() != 1 || stream_dec[0] != update {
+        return Err(-80);
+    }
+
     client
         .apply_epoch_update(
-            &update,
+            &stream_dec[0],
             table.state_epoch(),
             table.backend_epoch(),
             table.root(),

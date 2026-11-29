@@ -22,7 +22,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plinko
+          workspaces: |
+            plinko
+            plinko-rpc
 
       - name: Run plinko tests
         run: cargo test --manifest-path plinko/Cargo.toml
@@ -32,6 +34,9 @@ jobs:
 
       - name: Run plinko tests with the experimental features
         run: cargo test --manifest-path plinko/Cargo.toml --features tee,gpu
+
+      - name: Run plinko-rpc tests
+        run: cargo test --manifest-path plinko-rpc/Cargo.toml
 
       - name: Smoke test cost estimator binary
         run: |
@@ -100,10 +105,15 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plinko
+          workspaces: |
+            plinko
+            plinko-rpc
 
       - name: Run clippy on plinko
         run: cargo clippy --manifest-path plinko/Cargo.toml -- -W clippy::all
+
+      - name: Run clippy on plinko-rpc
+        run: cargo clippy --manifest-path plinko-rpc/Cargo.toml --all-targets -- -W clippy::all
 
   fmt:
     name: Format
@@ -119,6 +129,7 @@ jobs:
       - name: Check formatting
         run: |
           cargo fmt --manifest-path plinko/Cargo.toml -- --check
+          cargo fmt --manifest-path plinko-rpc/Cargo.toml -- --check
           cargo fmt --manifest-path scripts/wasm_multilevel_smoke/Cargo.toml -- --check
           cargo fmt --manifest-path scripts/wasm_keyword_smoke/Cargo.toml -- --check
           cargo fmt --manifest-path scripts/wasm_subtree_smoke/Cargo.toml -- --check
