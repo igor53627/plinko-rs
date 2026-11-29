@@ -15,7 +15,8 @@ The full Ethereum state is not a target: each client must download the database 
 | Path | Role |
 |------|------|
 | `src/main.rs` | **Extractor** — reads Reth on-disk DB via `reth-db` (MDBX-backed); writes flat `database.bin` + mappings |
-| `plinko/` | **Core crate** — iPRF, PMNS binomial sampling, HintInit (`src/hint_init.rs`, binary `plinko_hints`), 1-level protocol client/server (`src/protocol.rs`), experimental multi-level PIR prototype (`src/multilevel.rs`, binary `bench_multilevel`), 2-segment `KV-SCF` keyword PIR (`src/keyword.rs`, binary `bench_keyword`), Subtree-Cut Verifiable PIR (`src/subtree.rs`, binary `bench_subtree`), `wasm32-unknown-unknown` support (`--no-default-features`), optional CUDA |
+| `plinko/` | **Core crate** — iPRF, PMNS binomial sampling, HintInit (`src/hint_init.rs`, binary `plinko_hints`), 1-level protocol client/server (`src/protocol.rs`), experimental multi-level PIR prototype (`src/multilevel.rs`, binary `bench_multilevel`), 2-segment `KV-SCF` keyword PIR (`src/keyword.rs`, binary `bench_keyword`), Subtree-Cut Verifiable PIR (`src/subtree.rs`, binary `bench_subtree`, sans-I/O binary wire codecs in `src/subtree/wire.rs`), `wasm32-unknown-unknown` support (`--no-default-features`), optional CUDA |
+| `plinko-rpc/` | **Transport crate** (excluded standalone Cargo workspace) — chain-agnostic HTTP and RFC 9458 OHTTP server/client (`PlinkoRpcServer`, `TableHandle`, `OhttpGateway`, `PlinkoRpcClient`) for `plinko::subtree` snapshots, sparse deltas, and online queries (`docs/plinko_rpc.md`) |
 | `plinko/formal/` | **Rocq** models of the algorithms and proofs about the models, not about the Rust code (`plinko/formal/README.md`) |
 | `docs/` | Protocol, data format, benchmarks, verification |
 | `tee-test/` | SEV-SNP TEE benchmark notes (historical) |

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- `plinko::subtree::wire` and `plinko-rpc/` (`TASK-40`, `decision-3`): versioned sans-I/O binary wire codecs (`WIRE_VERSION = 1`, zero-import `wasm32-unknown-unknown` compatible) and excluded standalone `plinko-rpc/` workspace crate providing chain-agnostic HTTP + pure-Rust RFC 9458 OHTTP (`ohttp` + `bhttp`) transport (`GET /pir/v1/manifest`, copy-on-write paged immutable `/snapshots/{state_epoch}`, `/deltas/{from}..{to}` with `410 Gone` eviction, zero-copy XOR-undo recent-epoch query window on `/query`, `/ohttp-keys`, `/ohttp`), out-of-band `TrustedStateAnchor`/`TrustedMirrorAnchor` verification, strict non-retry / non-re-`HintInit` on `ClientPoisoned`, native HTTP+OHTTP E2E tests, zero-import WASM wire smoke coverage, and `docs/plinko_rpc.md`.
 - `plinko::subtree`: Subtree-Cut Verifiable Index PIR prototype (`SmtHasher`, `Keccak256Smt`, `Blake3Smt`, `Blake3CompactSmt`, `TopCap`, `SubtreeTable`, `SparseBucketDelta`, `VerifiedSubtreeHintBuilder`, `SubtreeClient<B, H>`, `PLNKSMTV` checkpoints) with 1-query SMT membership/non-membership verification over `IndexPirClient`, `wasm32-unknown-unknown` support, `bench_subtree` CLI benchmark, and `docs/subtree_verifiable_pir.md` (`TASK-39`).
 
 ### Changed
