@@ -1,14 +1,26 @@
-//! Chain-agnostic HTTP transport for `plinko::subtree` Verifiable PIR
-//! (`TASK-40` / `decision-3`), with RFC 9458 OHTTP encapsulation planned on top
-//! of its query dispatch hook.
+//! Chain-agnostic HTTP and RFC 9458 OHTTP transport for `plinko::subtree`
+//! Verifiable PIR (`TASK-40` / `decision-3`).
 //!
 //! `plinko-rpc` lives in an excluded standalone Cargo workspace so it depends
-//! only on `plinko` (`default-features = false`) and pure-Rust HTTP crates
-//! without inheriting chain-specific dependencies from the root workspace.
+//! only on `plinko` (`default-features = false`) and pure-Rust HTTP/OHTTP
+//! crates without inheriting chain-specific dependencies from the root
+//! workspace.
 
+pub mod client;
+pub mod ohttp;
 pub mod server;
 pub mod store;
 
+pub use client::{
+    ClientConfig, ClientError, OhttpKeySource, PlinkoRpcClient, QueryTransport,
+    TrustedMirrorAnchor, TrustedStateAnchor, MAX_OHTTP_KEYS_BYTES, MAX_OHTTP_RESPONSE_BYTES,
+};
+pub use ohttp::{
+    decapsulate_query_response, decode_and_sanitize_bhttp_request, encapsulate_query_request,
+    encode_minimal_bhttp_query_request, DecapsulatedQueryResponse, OhttpError, OhttpGateway,
+    SanitizedBhttpRequest, DEFAULT_BHTTP_AUTHORITY, MAX_OHTTP_REQUEST_BYTES, MEDIA_TYPE_OHTTP_KEYS,
+    MEDIA_TYPE_OHTTP_REQ, MEDIA_TYPE_OHTTP_RES, PATH_OHTTP_GATEWAY, PATH_OHTTP_KEYS,
+};
 pub use server::{
     PlinkoRpcServer, HEADER_CURRENT_STATE_EPOCH, HEADER_CURRENT_TABLE_EPOCH,
     HEADER_OLDEST_DELTA_EPOCH, HEADER_SNAPSHOT_DIGEST,

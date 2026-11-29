@@ -5,7 +5,13 @@
 //! - `GET  /pir/v1/tables/{name}/{table_epoch}/snapshots/{state_epoch}`
 //! - `GET  /pir/v1/tables/{name}/{table_epoch}/deltas/{range}` (`{from}..{to}`)
 //! - `POST /pir/v1/tables/{name}/query`
+//! - `GET  /pir/v1/ohttp-keys` (when an [`OhttpGateway`] is configured)
+//! - `POST /pir/v1/ohttp` (when an [`OhttpGateway`] is configured)
 
+use crate::ohttp::{
+    has_media_type, OhttpGateway, MAX_OHTTP_REQUEST_BYTES, MEDIA_TYPE_OHTTP_KEYS,
+    MEDIA_TYPE_OHTTP_REQ, MEDIA_TYPE_OHTTP_RES, PATH_OHTTP_GATEWAY, PATH_OHTTP_KEYS,
+};
 use crate::store::{DeltaLookupError, QueryWindowError, ServedTable, SnapshotPayload, StoreError};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -36,18 +42,34 @@ pub const HEADER_CURRENT_STATE_EPOCH: &str = "x-plinko-current-state-epoch";
 
 const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const CACHE_CONTROL_OHTTP_KEYS: &str = "public, max-age=3600";
 const CACHE_CONTROL_NO_STORE: &str = "no-store";
 
-/// Shared state for a chain-agnostic `plinko-rpc` HTTP server.
+/// Shared state for a chain-agnostic `plinko-rpc` HTTP / RFC 9458 OHTTP server.
 #[derive(Clone, Default)]
 pub struct PlinkoRpcServer {
     tables: Arc<RwLock<BTreeMap<String, Arc<dyn ServedTable>>>>,
+    ohttp: Option<OhttpGateway>,
 }
 
 impl PlinkoRpcServer {
-    /// Creates an empty [`PlinkoRpcServer`] with no registered tables.
+    /// Creates an empty [`PlinkoRpcServer`] with no registered tables and OHTTP disabled.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a clone of this server configured with an RFC 9458 [`OhttpGateway`].
+    ///
+    /// Enables `GET /pir/v1/ohttp-keys` and `POST /pir/v1/ohttp` and advertises
+    /// those paths in `GET /pir/v1/manifest`.
+    pub fn with_ohttp(mut self, gateway: OhttpGateway) -> Self {
+        self.ohttp = Some(gateway);
+        self
+    }
+
+    /// Returns the attached [`OhttpGateway`], if configured.
+    pub fn ohttp_gateway(&self) -> Option<&OhttpGateway> {
+        self.ohttp.as_ref()
     }
 
     /// Registers a [`ServedTable`] (such as a [`crate::TableHandle`]).
@@ -79,7 +101,7 @@ impl PlinkoRpcServer {
         }
     }
 
-    /// Builds an [`axum::Router`] serving the `/pir/v1/*` HTTP endpoints.
+    /// Builds an [`axum::Router`] serving the `/pir/v1/*` HTTP and OHTTP endpoints.
     pub fn router(&self) -> Router {
         Router::new()
             .route("/pir/v1/manifest", get(handle_manifest))
@@ -94,6 +116,11 @@ impl PlinkoRpcServer {
             .route(
                 "/pir/v1/tables/{name}/query",
                 post(handle_query).layer(DefaultBodyLimit::max(MAX_WIRE_QUERY_BYTES)),
+            )
+            .route(PATH_OHTTP_KEYS, get(handle_ohttp_keys))
+            .route(
+                PATH_OHTTP_GATEWAY,
+                post(handle_ohttp_gateway).layer(DefaultBodyLimit::max(MAX_OHTTP_REQUEST_BYTES)),
             )
             .with_state(self.clone())
     }
@@ -199,7 +226,15 @@ impl PlinkoRpcServer {
 }
 
 async fn handle_manifest(State(server): State<PlinkoRpcServer>) -> Response {
-    let result = tokio::task::spawn_blocking(move || server.manifest("", "").encode()).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let (keys_path, gw_path) = if server.ohttp.is_some() {
+            (PATH_OHTTP_KEYS, PATH_OHTTP_GATEWAY)
+        } else {
+            ("", "")
+        };
+        server.manifest(keys_path, gw_path).encode()
+    })
+    .await;
     match result {
         Ok(Ok(bytes)) => {
             let mut headers = no_store_headers();
@@ -425,6 +460,78 @@ async fn handle_query(
             StatusCode::INTERNAL_SERVER_ERROR,
             no_store_headers(),
             "query worker task failed",
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_ohttp_keys(State(server): State<PlinkoRpcServer>) -> Response {
+    let Some(gateway) = server.ohttp.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            no_store_headers(),
+            "OHTTP is not enabled on this server",
+        )
+            .into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(MEDIA_TYPE_OHTTP_KEYS),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_CONTROL_OHTTP_KEYS),
+    );
+    (
+        StatusCode::OK,
+        headers,
+        gateway.encoded_key_configs().to_vec(),
+    )
+        .into_response()
+}
+
+async fn handle_ohttp_gateway(
+    State(server): State<PlinkoRpcServer>,
+    req_headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(gateway) = server.ohttp.clone() else {
+        return (
+            StatusCode::NOT_FOUND,
+            no_store_headers(),
+            "OHTTP is not enabled on this server",
+        )
+            .into_response();
+    };
+    if !has_media_type(&req_headers, MEDIA_TYPE_OHTTP_REQ) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            no_store_headers(),
+            "expected Content-Type: message/ohttp-req",
+        )
+            .into_response();
+    }
+    let result =
+        tokio::task::spawn_blocking(move || gateway.handle_encapsulated_request(&server, &body))
+            .await;
+
+    match result {
+        Ok(Ok(enc_res)) => {
+            let mut headers = no_store_headers();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE_OHTTP_RES));
+            (StatusCode::OK, headers, enc_res).into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            no_store_headers(),
+            format!("OHTTP gateway rejected request: {err}"),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            no_store_headers(),
+            "OHTTP gateway worker task failed",
         )
             .into_response(),
     }

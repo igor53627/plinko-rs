@@ -4,7 +4,7 @@
 name = "plinko-rpc"
 version = "0.4.0"
 edition = "2021"
-description = "Chain-agnostic HTTP transport for Plinko Verifiable PIR (RFC 9458 OHTTP planned)"
+description = "Chain-agnostic HTTP and RFC 9458 OHTTP transport for Plinko Verifiable PIR"
 license = "MIT"
 repository = "https://github.com/igor53627/plinko-rs"
 keywords = ["pir", "ohttp", "rpc", "privacy", "cryptography"]
@@ -13,14 +13,18 @@ categories = ["cryptography", "network-programming"]
 [dependencies]
 plinko = { path = "../plinko", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+bhttp = "0.8"
+blake3 = "1.5"
 bytes = "1.10"
 http = "1.3"
 http-body = "1.0"
+ohttp = { version = "0.8", default-features = false, features = ["client", "server", "rust-hpke"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 tokio = { version = "1.44", features = ["rt-multi-thread", "net", "sync", "macros", "io-util"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
 hyper = { version = "1.6", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-rand = "0.8"
 rand_chacha = "0.3"
