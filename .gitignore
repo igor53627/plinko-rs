@@ -1,4 +1,5 @@
 /target
+/plinko-rpc/target
 /scripts/wasm_*/target
 /data
 deltas/

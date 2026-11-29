@@ -38,3 +38,4 @@ plinko = { path = "plinko", default-features = false }
 
 [workspace]
 members = ["plinko"]
+exclude = ["plinko-rpc"]
