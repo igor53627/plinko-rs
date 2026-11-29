@@ -1,0 +1,2 @@
+# TigerStyle function-length gate for `plinko-rpc` library code (`docs/plinko_rpc_tigerstyle.md`).
+too-many-lines-threshold = 70

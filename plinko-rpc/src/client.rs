@@ -471,104 +471,93 @@ impl PlinkoRpcClient {
             return Err(http_status_error(resp).await);
         }
 
-        // Incrementally read the 10-byte PSS1 header prefix + exact header payload
-        // before streaming raw database.bin bytes straight into VerifiedSubtreeHintBuilder.
         let mut header_buf: Vec<u8> = Vec::new();
         let mut target_header_len: Option<usize> = None;
-        let mut builder_state: Option<(VerifiedSubtreeHintBuilder<H>, usize, usize)> = None;
+        let mut stream_state: Option<SnapshotStreamState<H>> = None;
 
         while let Some(chunk) = resp
             .chunk()
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?
         {
-            if let Some((ref mut builder, expected_db_bytes, ref mut fed_db_bytes)) = builder_state
-            {
-                let next_fed: usize = fed_db_bytes
-                    .checked_add(chunk.len())
-                    .ok_or(ClientError::MirrorMismatch("snapshot byte count overflow"))?;
-                if next_fed > expected_db_bytes {
-                    return Err(ClientError::MirrorMismatch(
-                        "snapshot stream exceeded spec.database_bytes()",
-                    ));
-                }
-                builder.push_bytes(&chunk)?;
-                *fed_db_bytes = next_fed;
+            if let Some(ref mut state) = stream_state {
+                state.push_chunk(&chunk)?;
                 continue;
             }
-
             header_buf.extend_from_slice(&chunk);
             if target_header_len.is_none() && header_buf.len() >= 10 {
-                let payload_len: usize = u32::from_le_bytes(
-                    header_buf[6..10].try_into().expect("4-byte payload length"),
-                ) as usize;
-                let total_hdr: usize = 10usize.checked_add(payload_len).ok_or(
-                    ClientError::Wire(WireError::BudgetExceeded("snapshot header length overflow")),
-                )?;
-                if total_hdr > MAX_WIRE_SNAPSHOT_HEADER_BYTES {
-                    return Err(ClientError::Wire(WireError::BudgetExceeded(
-                        "snapshot header exceeds MAX_WIRE_SNAPSHOT_HEADER_BYTES",
-                    )));
-                }
-                target_header_len = Some(total_hdr);
+                target_header_len = Some(parse_snapshot_header_frame_len(&header_buf)?);
             }
-
             if let Some(hdr_len) = target_header_len {
                 if header_buf.len() >= hdr_len {
-                    let header: SubtreeSnapshotHeader =
-                        SubtreeSnapshotHeader::decode(&header_buf[..hdr_len])?;
-                    validate_snapshot_header_against_anchors(
-                        &header,
+                    stream_state = Some(self.init_snapshot_stream_state(
+                        &header_buf[..hdr_len],
+                        &header_buf[hdr_len..],
                         table_epoch,
                         trusted_state,
                         trusted_mirror,
-                        hasher.hasher_id(),
-                    )?;
-                    validate_hint_init_budget(&header.params, threads, self.max_hint_init_bytes)?;
-                    let expected_db_bytes: usize = header.spec.database_bytes();
-                    let expected_digest: [u8; 32] = trusted_mirror
-                        .snapshot_digest
-                        .unwrap_or(header.snapshot_digest);
-                    let mut builder = VerifiedSubtreeHintBuilder::new(
-                        header.spec,
-                        header.params,
+                        &hasher,
                         seed,
                         threads,
-                        hasher.clone(),
-                        trusted_state.root,
-                        Some(expected_digest),
-                        trusted_state.state_epoch,
-                        trusted_mirror.backend_epoch,
-                        header.overflow,
-                    )?;
-                    let leftover: &[u8] = &header_buf[hdr_len..];
-                    if leftover.len() > expected_db_bytes {
-                        return Err(ClientError::MirrorMismatch(
-                            "snapshot stream exceeded spec.database_bytes()",
-                        ));
-                    }
-                    if !leftover.is_empty() {
-                        builder.push_bytes(leftover)?;
-                    }
-                    let fed_db_bytes: usize = leftover.len();
+                    )?);
                     header_buf.clear();
                     header_buf.shrink_to_fit();
-                    builder_state = Some((builder, expected_db_bytes, fed_db_bytes));
                 }
-            } else if header_buf.len() > 10 {
-                return Err(ClientError::Wire(WireError::UnexpectedEof));
             }
         }
 
-        let Some((builder, expected_db_bytes, fed_db_bytes)) = builder_state else {
+        let Some(state) = stream_state else {
             return Err(ClientError::Wire(WireError::UnexpectedEof));
         };
-        if fed_db_bytes != expected_db_bytes {
-            return Err(ClientError::MirrorMismatch(
-                "snapshot stream ended before spec.database_bytes()",
-            ));
+        state.finish()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_snapshot_stream_state<H: SmtHasher>(
+        &self,
+        header_bytes: &[u8],
+        leftover: &[u8],
+        table_epoch: u64,
+        trusted_state: TrustedStateAnchor,
+        trusted_mirror: TrustedMirrorAnchor,
+        hasher: &H,
+        seed: &[u8; 32],
+        threads: usize,
+    ) -> Result<SnapshotStreamState<H>, ClientError> {
+        let header: SubtreeSnapshotHeader = SubtreeSnapshotHeader::decode(header_bytes)?;
+        validate_snapshot_header_against_anchors(
+            &header,
+            table_epoch,
+            trusted_state,
+            trusted_mirror,
+            hasher.hasher_id(),
+        )?;
+        validate_hint_init_budget(&header.params, threads, self.max_hint_init_bytes)?;
+        let expected_db_bytes: usize = header.spec.database_bytes();
+        let expected_digest: [u8; 32] = trusted_mirror
+            .snapshot_digest
+            .unwrap_or(header.snapshot_digest);
+        let builder = VerifiedSubtreeHintBuilder::new(
+            header.spec,
+            header.params,
+            seed,
+            threads,
+            hasher.clone(),
+            trusted_state.root,
+            Some(expected_digest),
+            trusted_state.state_epoch,
+            trusted_mirror.backend_epoch,
+            header.overflow,
+        )?;
+        let mut state = SnapshotStreamState {
+            builder,
+            expected_db_bytes,
+            fed_db_bytes: 0,
+        };
+        if !leftover.is_empty() {
+            state.push_chunk(leftover)?;
         }
-        Ok(builder.finish()?)
+        Ok(state)
     }
 
     /// Fetches an ordered contiguous delta stream (`PSD1`) for
@@ -811,6 +800,60 @@ impl PlinkoRpcClient {
         *guard = Some(fetched.clone());
         Ok(fetched)
     }
+}
+
+struct SnapshotStreamState<H: SmtHasher> {
+    builder: VerifiedSubtreeHintBuilder<H>,
+    expected_db_bytes: usize,
+    fed_db_bytes: usize,
+}
+
+impl<H: SmtHasher> SnapshotStreamState<H> {
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), ClientError> {
+        let next_fed: usize = self
+            .fed_db_bytes
+            .checked_add(chunk.len())
+            .ok_or(ClientError::MirrorMismatch("snapshot byte count overflow"))?;
+        if next_fed > self.expected_db_bytes {
+            return Err(ClientError::MirrorMismatch(
+                "snapshot stream exceeded spec.database_bytes()",
+            ));
+        }
+        self.builder.push_bytes(chunk)?;
+        self.fed_db_bytes = next_fed;
+        debug_assert!(self.fed_db_bytes <= self.expected_db_bytes);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<SubtreeClient<MultiLevelClient, H>, ClientError> {
+        if self.fed_db_bytes != self.expected_db_bytes {
+            return Err(ClientError::MirrorMismatch(
+                "snapshot stream ended before spec.database_bytes()",
+            ));
+        }
+        Ok(self.builder.finish()?)
+    }
+}
+
+fn parse_snapshot_header_frame_len(header_buf: &[u8]) -> Result<usize, ClientError> {
+    debug_assert!(header_buf.len() >= 10);
+    let payload_len: usize = u32::from_le_bytes(
+        header_buf[6..10]
+            .try_into()
+            .expect("4-byte snapshot header payload length"),
+    ) as usize;
+    let total_hdr: usize =
+        10usize
+            .checked_add(payload_len)
+            .ok_or(ClientError::Wire(WireError::BudgetExceeded(
+                "snapshot header length overflow",
+            )))?;
+    if total_hdr > MAX_WIRE_SNAPSHOT_HEADER_BYTES {
+        return Err(ClientError::Wire(WireError::BudgetExceeded(
+            "snapshot header exceeds MAX_WIRE_SNAPSHOT_HEADER_BYTES",
+        )));
+    }
+    Ok(total_hdr)
 }
 
 struct PendingLookupGuard<'a, H: SmtHasher> {

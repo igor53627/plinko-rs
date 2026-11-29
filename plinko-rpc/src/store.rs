@@ -318,12 +318,47 @@ impl<H: SmtHasher> ManagedTable<H> {
             overflow: table.overflow().clone(),
         };
         let header_bytes: Vec<u8> = header.encode_with_limit(max_header_bytes)?;
+        debug_assert_eq!(
+            snapshot_header_wire_len(
+                params.levels.len(),
+                table.spec().value_size,
+                table.overflow().len(),
+            ),
+            Some(header_bytes.len())
+        );
+        debug_assert_eq!(database_len, table.database().len());
         Ok(SnapshotPayload {
             header: Arc::from(header_bytes),
             pages,
             database_len,
             snapshot_digest: digest,
         })
+    }
+
+    fn debug_assert_invariants(&self) {
+        debug_assert!(self.deltas.len() <= self.retention.max_delta_epochs);
+        debug_assert!(self.retained_snapshots.len() <= self.retention.max_retained_snapshots);
+        debug_assert_eq!(
+            self.current_snapshot.database_len,
+            self.table.database().len()
+        );
+        debug_assert!(self.max_snapshot_header_bytes <= MAX_WIRE_SNAPSHOT_HEADER_BYTES);
+        debug_assert!(self.max_delta_stream_bytes <= MAX_WIRE_DELTA_STREAM_BYTES);
+        let cur_table_epoch: u64 = self.table.spec().table_epoch;
+        for pair in self.deltas.iter().zip(self.deltas.iter().skip(1)) {
+            debug_assert_eq!(pair.0.update.table_epoch, cur_table_epoch);
+            debug_assert_eq!(pair.1.update.table_epoch, cur_table_epoch);
+            debug_assert_eq!(pair.0.update.to_state_epoch, pair.1.update.from_state_epoch);
+            debug_assert_eq!(
+                pair.0.update.to_backend_epoch,
+                pair.1.update.from_backend_epoch
+            );
+        }
+        if let Some(last) = self.deltas.back() {
+            debug_assert_eq!(last.update.table_epoch, cur_table_epoch);
+            debug_assert_eq!(last.update.to_state_epoch, self.table.state_epoch());
+            debug_assert_eq!(last.update.to_backend_epoch, self.table.backend_epoch());
+        }
     }
 
     fn push_retained_snapshot(
@@ -535,6 +570,7 @@ impl<H: SmtHasher> TableHandle<H> {
                 guard.deltas.pop_front();
             }
         }
+        guard.debug_assert_invariants();
         Ok(update)
     }
 
@@ -581,6 +617,7 @@ impl<H: SmtHasher> TableHandle<H> {
         guard.params = new_params;
         guard.current_snapshot = next_snapshot;
         guard.deltas.clear();
+        guard.debug_assert_invariants();
         Ok(())
     }
 }
@@ -659,43 +696,12 @@ impl<H: SmtHasher + Send + Sync + 'static> ServedTable for TableHandle<H> {
             return encode_delta_stream(&[]).map_err(DeltaLookupError::Wire);
         }
 
-        let start_idx: usize = guard
-            .deltas
-            .iter()
-            .position(|d| d.update.from_state_epoch == from_epoch)
-            .ok_or(DeltaLookupError::BoundaryNotFound)?;
-        let end_idx: usize = guard
-            .deltas
-            .iter()
-            .position(|d| d.update.to_state_epoch == to_epoch)
-            .ok_or(DeltaLookupError::BoundaryNotFound)?;
-        if end_idx < start_idx {
-            return Err(DeltaLookupError::BoundaryNotFound);
-        }
-        let count: usize = end_idx - start_idx + 1;
-        if count > MAX_WIRE_DELTA_STREAM_FRAMES {
-            return Err(DeltaLookupError::TooManyFrames);
-        }
-        // Pre-check exact PSD1 encoded byte length before cloning or serializing.
-        // Framing: magic (4) + version (2) + frame_count (4) + sum_i (frame_len (4) + frame_i).
-        let max_bytes: usize = guard.max_delta_stream_bytes;
-        let mut total_bytes: usize = 10;
-        for d in guard.deltas.iter().skip(start_idx).take(count) {
-            total_bytes = total_bytes
-                .checked_add(4)
-                .and_then(|n| n.checked_add(d.encoded_len))
-                .ok_or(DeltaLookupError::ResponseTooLarge { max_bytes })?;
-            if total_bytes > max_bytes {
-                return Err(DeltaLookupError::ResponseTooLarge { max_bytes });
-            }
-        }
-        let slice: Vec<SubtreeEpochUpdate> = guard
-            .deltas
-            .iter()
-            .skip(start_idx)
-            .take(count)
-            .map(|d| d.update.clone())
-            .collect();
+        let (slice, total_bytes): (Vec<SubtreeEpochUpdate>, usize) = select_delta_slice(
+            &guard.deltas,
+            from_epoch,
+            to_epoch,
+            guard.max_delta_stream_bytes,
+        )?;
         let encoded: Vec<u8> = encode_delta_stream(&slice).map_err(DeltaLookupError::Wire)?;
         debug_assert_eq!(encoded.len(), total_bytes);
         Ok(encoded)
@@ -761,38 +767,93 @@ impl<H: SmtHasher + Send + Sync + 'static> ServedTable for TableHandle<H> {
             target_backend_epoch,
         )
         .map_err(|e| QueryWindowError::InvalidQuery(e.to_string()))?;
-
-        // MultiLevelServer::answer already validated `query.query.level`, `colors`, and `offsets`.
         let block_size: usize = guard.params.levels[query.query.level].block_size;
-        for retained in guard.deltas.iter().skip(start_idx) {
-            for patch in &retained.update.bucket_patches {
-                let idx: usize = patch.bucket_idx;
-                let blk: usize = idx / block_size;
-                let off: usize = idx % block_size;
-                if blk < query.query.offsets.len() && query.query.offsets[blk] as usize == off {
-                    let target: &mut [u8] = if query.query.colors[blk] == 0 {
-                        &mut answer.parity_0
-                    } else {
-                        &mut answer.parity_1
-                    };
-                    for (run_off, run_bytes) in &patch.runs {
-                        let start: usize = *run_off as usize;
-                        let end: usize = start + run_bytes.len();
-                        if let Some(dst) = target.get_mut(start..end) {
-                            for (d, &b) in dst.iter_mut().zip(run_bytes.iter()) {
-                                *d ^= b;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        apply_xor_undo_deltas(
+            &mut answer,
+            &query.query,
+            block_size,
+            guard.deltas.iter().skip(start_idx),
+        );
 
         Ok(SubtreeLookupAnswer {
             table_epoch: cur_table_epoch,
             state_epoch: query.state_epoch,
             answer,
         })
+    }
+}
+
+fn select_delta_slice(
+    deltas: &VecDeque<RetainedDelta>,
+    from_epoch: u64,
+    to_epoch: u64,
+    max_bytes: usize,
+) -> Result<(Vec<SubtreeEpochUpdate>, usize), DeltaLookupError> {
+    let start_idx: usize = deltas
+        .iter()
+        .position(|d| d.update.from_state_epoch == from_epoch)
+        .ok_or(DeltaLookupError::BoundaryNotFound)?;
+    let end_idx: usize = deltas
+        .iter()
+        .position(|d| d.update.to_state_epoch == to_epoch)
+        .ok_or(DeltaLookupError::BoundaryNotFound)?;
+    if end_idx < start_idx {
+        return Err(DeltaLookupError::BoundaryNotFound);
+    }
+    let count: usize = end_idx - start_idx + 1;
+    if count > MAX_WIRE_DELTA_STREAM_FRAMES {
+        return Err(DeltaLookupError::TooManyFrames);
+    }
+    // Pre-check exact PSD1 encoded byte length before cloning or serializing.
+    // Framing: magic (4) + version (2) + frame_count (4) + sum_i (frame_len (4) + frame_i).
+    let mut total_bytes: usize = 10;
+    for d in deltas.iter().skip(start_idx).take(count) {
+        total_bytes = total_bytes
+            .checked_add(4)
+            .and_then(|n| n.checked_add(d.encoded_len))
+            .ok_or(DeltaLookupError::ResponseTooLarge { max_bytes })?;
+        if total_bytes > max_bytes {
+            return Err(DeltaLookupError::ResponseTooLarge { max_bytes });
+        }
+    }
+    let slice: Vec<SubtreeEpochUpdate> = deltas
+        .iter()
+        .skip(start_idx)
+        .take(count)
+        .map(|d| d.update.clone())
+        .collect();
+    Ok((slice, total_bytes))
+}
+
+fn apply_xor_undo_deltas<'a>(
+    answer: &mut MultiLevelAnswer,
+    query: &MultiLevelQuery,
+    block_size: usize,
+    retained_deltas: impl Iterator<Item = &'a RetainedDelta>,
+) {
+    debug_assert!(block_size > 0);
+    for retained in retained_deltas {
+        for patch in &retained.update.bucket_patches {
+            let idx: usize = patch.bucket_idx;
+            let blk: usize = idx / block_size;
+            let off: usize = idx % block_size;
+            if blk < query.offsets.len() && query.offsets[blk] as usize == off {
+                let target: &mut [u8] = if query.colors[blk] == 0 {
+                    &mut answer.parity_0
+                } else {
+                    &mut answer.parity_1
+                };
+                for (run_off, run_bytes) in &patch.runs {
+                    let start: usize = *run_off as usize;
+                    let end: usize = start + run_bytes.len();
+                    if let Some(dst) = target.get_mut(start..end) {
+                        for (d, &b) in dst.iter_mut().zip(run_bytes.iter()) {
+                            *d ^= b;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

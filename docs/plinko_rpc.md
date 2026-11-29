@@ -129,10 +129,14 @@ state_root = Hash("app-state-v1" || table_a_root || table_b_root || ...)
 
 ## Build and Verification
 
+See `docs/plinko_rpc_tigerstyle.md` for the full TigerStyle profile, resource-limits
+table, and VOPR deterministic simulation suite.
+
 ```bash
-# Native HTTP + RFC 9458 OHTTP unit and E2E tests
+# Native HTTP + RFC 9458 OHTTP unit, E2E, and VOPR simulation tests
 cargo test --manifest-path plinko-rpc/Cargo.toml
-cargo clippy --manifest-path plinko-rpc/Cargo.toml --all-targets -- -W clippy::all
+cargo clippy --manifest-path plinko-rpc/Cargo.toml --lib -- -D warnings -D clippy::too_many_lines
+cargo clippy --manifest-path plinko-rpc/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path plinko-rpc/Cargo.toml -- --check
 
 # Core wire codec tests (--no-default-features) and zero-import WASM smoke test
