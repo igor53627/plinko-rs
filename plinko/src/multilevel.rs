@@ -4384,15 +4384,21 @@ fn run_scoped_workers_mut<S: Send, F: Fn(&mut S) + Sync>(states: &mut [S], f: F)
             let work_ref = &work;
             let mut handles = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
-                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(s, || {
-                    while let Some(st) = work_ref.lock().unwrap().next() {
-                        f_ref(st);
-                    }
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(s, || loop {
+                    let next: Option<&mut S> = { work_ref.lock().unwrap().next() };
+                    let Some(st) = next else {
+                        break;
+                    };
+                    f_ref(st);
                 }) {
                     handles.push(handle);
                 }
             }
-            while let Some(st) = work_ref.lock().unwrap().next() {
+            loop {
+                let next: Option<&mut S> = { work_ref.lock().unwrap().next() };
+                let Some(st) = next else {
+                    break;
+                };
                 f_ref(st);
             }
             for h in handles {
@@ -5581,6 +5587,18 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn run_scoped_workers_mut_executes_states_concurrently() {
+        let barrier = std::sync::Barrier::new(2);
+        let mut states: [usize; 2] = [0, 0];
+        run_scoped_workers_mut(&mut states, |slot| {
+            barrier.wait();
+            *slot = 1;
+        });
+        assert_eq!(states, [1, 1]);
     }
 
     #[test]
