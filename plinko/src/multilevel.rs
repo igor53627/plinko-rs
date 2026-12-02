@@ -1253,9 +1253,16 @@ impl LevelAccumulator {
             }
             LevelParityAccum::Sharded(buf) => {
                 debug_assert_eq!(spec.backend, LevelBackend::FlatAes);
-
-                let shard_workers: usize =
-                    effective_threads(self.workers, spec.num_primary.max(spec.num_backup).max(1));
+                let num_chunk_blocks: usize = block_end - block_start;
+                let total_hint_ops: usize = num_chunk_blocks.saturating_mul(spec.total_hints());
+                // Avoid spawning scoped shard workers when a streaming chunk is too small
+                // to amortize thread startup (e.g. single-block chunks).
+                const SHARD_MIN_OPS_PER_WORKER: usize = 8_192;
+                let max_for_work: usize = (total_hint_ops / SHARD_MIN_OPS_PER_WORKER).max(1);
+                let shard_workers: usize = effective_threads(
+                    self.workers.min(max_for_work),
+                    spec.num_primary.max(spec.num_backup).max(1),
+                );
                 let reg_chunk: usize = spec.num_primary.div_ceil(shard_workers).max(1);
                 let bak_chunk: usize = spec.num_backup.div_ceil(shard_workers).max(1);
 
@@ -4046,6 +4053,7 @@ fn derive_block_ciphers_range(
     for (_, mut chunk) in out_chunks {
         ciphers.append(&mut chunk);
     }
+    debug_assert_eq!(ciphers.len(), count);
     ciphers
 }
 
@@ -4353,29 +4361,40 @@ fn run_scoped_workers<F: Fn() + Sync>(workers: usize, f: F) {
 }
 
 fn run_scoped_workers_mut<S: Send, F: Fn(&mut S) + Sync>(states: &mut [S], f: F) {
-    let Some((first, rest)) = states.split_first_mut() else {
-        return;
-    };
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = rest;
-        f(first);
+        for st in states.iter_mut() {
+            f(st);
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if rest.is_empty() {
-            f(first);
+        if states.len() <= 1 {
+            if let Some(first) = states.first_mut() {
+                f(first);
+            }
             return;
         }
+        // Distribute `&mut S` through a work-stealing iterator so every state is
+        // processed exactly once even if `spawn_scoped` fails for some workers.
+        let worker_count: usize = states.len() - 1;
+        let work = std::sync::Mutex::new(states.iter_mut());
         std::thread::scope(|s| {
             let f_ref: &F = &f;
-            let mut handles = Vec::with_capacity(rest.len());
-            for st in rest.iter_mut() {
-                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(s, move || f_ref(st)) {
+            let work_ref = &work;
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(s, || {
+                    while let Some(st) = work_ref.lock().unwrap().next() {
+                        f_ref(st);
+                    }
+                }) {
                     handles.push(handle);
                 }
             }
-            f_ref(first);
+            while let Some(st) = work_ref.lock().unwrap().next() {
+                f_ref(st);
+            }
             for h in handles {
                 h.join().unwrap();
             }
@@ -5566,38 +5585,41 @@ mod tests {
 
     #[test]
     fn sharded_flat_aes_matches_single_thread_across_unaligned_counts_and_sizes() {
-        // Choose num_blocks <= total_hints so multi-threaded FlatAes exercises LevelParityAccum::Sharded.
-        let num_entries: usize = 37;
-        let record_size: usize = 29; // non-multiple of 8
-        let spec = LevelSpec {
-            block_size: 8,
-            num_blocks: 5,   // partial final block (5 valid entries)
-            num_primary: 19, // non-multiple of 8 and non-multiple of worker count
-            num_backup: 13,  // non-multiple of 8 and non-multiple of worker count
-            backend: LevelBackend::FlatAes,
-        };
-        let params: MultiLevelParams =
-            MultiLevelParams::custom(num_entries, record_size, vec![spec]).unwrap();
-        let db: Vec<u8> = make_db(num_entries, record_size, 0x1234);
-        let seed: [u8; 32] = [0x99; 32];
+        // Test both below and above SHARD_MIN_OPS_PER_WORKER with non-multiple-of-8
+        // record sizes, partial final blocks, and unaligned hint counts.
+        let cases: [(usize, usize, usize, usize, usize); 2] =
+            [(37, 29, 5, 19, 13), (261, 29, 33, 1027, 509)];
+        for (num_entries, record_size, num_blocks, num_primary, num_backup) in cases {
+            let spec = LevelSpec {
+                block_size: 8,
+                num_blocks,
+                num_primary,
+                num_backup,
+                backend: LevelBackend::FlatAes,
+            };
+            let params: MultiLevelParams =
+                MultiLevelParams::custom(num_entries, record_size, vec![spec]).unwrap();
+            let db: Vec<u8> = make_db(num_entries, record_size, 0x1234);
+            let seed: [u8; 32] = [0x99; 32];
 
-        let c1: MultiLevelClient =
-            MultiLevelClient::hint_init(params.clone(), &seed, &db, 1).unwrap();
-        for threads in [2usize, 3, 4, 8] {
-            let cm: MultiLevelClient =
-                MultiLevelClient::hint_init(params.clone(), &seed, &db, threads).unwrap();
-            assert_eq!(
-                cm.levels[0].primary_parities, c1.levels[0].primary_parities,
-                "primary mismatch at threads={threads}"
-            );
-            assert_eq!(
-                cm.levels[0].backup_parities_0, c1.levels[0].backup_parities_0,
-                "b0 mismatch at threads={threads}"
-            );
-            assert_eq!(
-                cm.levels[0].backup_parities_1, c1.levels[0].backup_parities_1,
-                "b1 mismatch at threads={threads}"
-            );
+            let c1: MultiLevelClient =
+                MultiLevelClient::hint_init(params.clone(), &seed, &db, 1).unwrap();
+            for threads in [2usize, 3, 4, 8] {
+                let cm: MultiLevelClient =
+                    MultiLevelClient::hint_init(params.clone(), &seed, &db, threads).unwrap();
+                assert_eq!(
+                    cm.levels[0].primary_parities, c1.levels[0].primary_parities,
+                    "primary mismatch at entries={num_entries} threads={threads}"
+                );
+                assert_eq!(
+                    cm.levels[0].backup_parities_0, c1.levels[0].backup_parities_0,
+                    "b0 mismatch at entries={num_entries} threads={threads}"
+                );
+                assert_eq!(
+                    cm.levels[0].backup_parities_1, c1.levels[0].backup_parities_1,
+                    "b1 mismatch at entries={num_entries} threads={threads}"
+                );
+            }
         }
     }
 }

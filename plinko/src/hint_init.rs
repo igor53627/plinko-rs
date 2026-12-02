@@ -445,7 +445,8 @@ impl BlockScratch {
         self.active_hints.clear();
         let mut start: usize = 0;
         while start < reg_limit {
-            let chunk_len: usize = self.select_vals.len().min(reg_limit - start);
+            let rem_batch: usize = FORWARD_HINT_BATCH - self.active_hints.len();
+            let chunk_len: usize = self.select_vals.len().min(reg_limit - start).min(rem_batch);
             subset_prf.select_batch_for_block(
                 start as u64,
                 block,
@@ -460,9 +461,10 @@ impl BlockScratch {
             }
             start += chunk_len;
 
-            if (self.active_hints.len() >= FORWARD_HINT_BATCH || start == reg_limit)
+            if (self.active_hints.len() == FORWARD_HINT_BATCH || start == reg_limit)
                 && !self.active_hints.is_empty()
             {
+                debug_assert!(self.active_hints.len() <= FORWARD_HINT_BATCH);
                 table.forward_batch_with_keys(
                     &self.active_hints,
                     &mut self.sr_keys,
@@ -479,7 +481,12 @@ impl BlockScratch {
         self.backup_in_flags.clear();
         let mut b_start: usize = 0;
         while b_start < bak_limit {
-            let chunk_len: usize = self.select_vals.len().min(bak_limit - b_start);
+            let rem_batch: usize = FORWARD_HINT_BATCH - self.active_hints.len();
+            let chunk_len: usize = self
+                .select_vals
+                .len()
+                .min(bak_limit - b_start)
+                .min(rem_batch);
             let hint_base: u64 = (layout.num_regular + b_start) as u64;
             subset_prf.select_batch_for_block(hint_base, block, &mut self.select_vals[..chunk_len]);
             for i in 0..chunk_len {
@@ -493,9 +500,11 @@ impl BlockScratch {
             }
             b_start += chunk_len;
 
-            if (self.active_hints.len() >= FORWARD_HINT_BATCH || b_start == bak_limit)
+            if (self.active_hints.len() == FORWARD_HINT_BATCH || b_start == bak_limit)
                 && !self.active_hints.is_empty()
             {
+                debug_assert!(self.active_hints.len() <= FORWARD_HINT_BATCH);
+                debug_assert_eq!(self.active_hints.len(), self.backup_in_flags.len());
                 table.forward_batch_with_keys(
                     &self.active_hints,
                     &mut self.sr_keys,
