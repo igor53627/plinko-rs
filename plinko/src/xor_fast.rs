@@ -269,4 +269,87 @@ mod tests {
             assert_eq!(got_bytes, exp_bytes, "bytes mismatch at len={len}");
         }
     }
+
+    #[test]
+    fn xor_kernels_handle_unaligned_offsets_and_preserve_sentinels() {
+        const SRC_PAD_LEFT: usize = 1;
+        const DST_BYTES_PAD_LEFT: usize = 3;
+        const DST_WORDS_PAD_LEFT: usize = 1;
+        const SENTINEL_BYTE: u8 = 0xa5;
+        const SENTINEL_WORD: u64 = 0xa5a5_5a5a_dead_beef;
+
+        for len in [
+            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65, 127, 128, 129, 255, 256,
+            257, 519,
+        ] {
+            let mut src_buf: Vec<u8> = vec![0x3c; SRC_PAD_LEFT + len + 5];
+            for i in 0..len {
+                src_buf[SRC_PAD_LEFT + i] = ((i * 73 + 19) & 0xff) as u8;
+            }
+            let src: &[u8] = &src_buf[SRC_PAD_LEFT..SRC_PAD_LEFT + len];
+
+            let words_len: usize = len.div_ceil(8);
+            let mut got_words_buf: Vec<u64> =
+                vec![SENTINEL_WORD; DST_WORDS_PAD_LEFT + words_len + 2];
+            for i in 0..words_len {
+                got_words_buf[DST_WORDS_PAD_LEFT + i] =
+                    (i as u64).wrapping_mul(0x0123_4567_89ab_cdef) ^ 0x55aa_55aa_55aa_55aa;
+            }
+            let mut exp_words_buf: Vec<u64> = got_words_buf.clone();
+            xor_bytes_into_words(
+                &mut got_words_buf[DST_WORDS_PAD_LEFT..DST_WORDS_PAD_LEFT + words_len],
+                src,
+            );
+            xor_bytes_into_words_scalar(
+                &mut exp_words_buf[DST_WORDS_PAD_LEFT..DST_WORDS_PAD_LEFT + words_len],
+                src,
+            );
+            assert_eq!(
+                got_words_buf, exp_words_buf,
+                "offset words mismatch at len={len}"
+            );
+            assert!(
+                got_words_buf[..DST_WORDS_PAD_LEFT]
+                    .iter()
+                    .all(|&w| w == SENTINEL_WORD),
+                "leading word sentinel corrupted at len={len}"
+            );
+            assert!(
+                got_words_buf[DST_WORDS_PAD_LEFT + words_len..]
+                    .iter()
+                    .all(|&w| w == SENTINEL_WORD),
+                "trailing word sentinel corrupted at len={len}"
+            );
+
+            let mut got_bytes_buf: Vec<u8> = vec![SENTINEL_BYTE; DST_BYTES_PAD_LEFT + len + 7];
+            for i in 0..len {
+                got_bytes_buf[DST_BYTES_PAD_LEFT + i] = ((i * 41 + 7) & 0xff) as u8;
+            }
+            let mut exp_bytes_buf: Vec<u8> = got_bytes_buf.clone();
+            xor_bytes_in_place(
+                &mut got_bytes_buf[DST_BYTES_PAD_LEFT..DST_BYTES_PAD_LEFT + len],
+                src,
+            );
+            xor_bytes_in_place_scalar(
+                &mut exp_bytes_buf[DST_BYTES_PAD_LEFT..DST_BYTES_PAD_LEFT + len],
+                src,
+            );
+            assert_eq!(
+                got_bytes_buf, exp_bytes_buf,
+                "offset bytes mismatch at len={len}"
+            );
+            assert!(
+                got_bytes_buf[..DST_BYTES_PAD_LEFT]
+                    .iter()
+                    .all(|&b| b == SENTINEL_BYTE),
+                "leading byte sentinel corrupted at len={len}"
+            );
+            assert!(
+                got_bytes_buf[DST_BYTES_PAD_LEFT + len..]
+                    .iter()
+                    .all(|&b| b == SENTINEL_BYTE),
+                "trailing byte sentinel corrupted at len={len}"
+            );
+        }
+    }
 }

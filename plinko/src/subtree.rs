@@ -432,9 +432,14 @@ impl Keccak256Smt {
     /// `cut_depth` in one cross-bucket SIMD batch, grouping leaves by solo-suffix
     /// height so vector lanes stay full across sparse or uneven buckets.
     ///
-    /// Custom [`SmtHasher`] implementations that share the canonical Keccak-256
-    /// internal node rule can delegate [`SmtHasher::fold_buckets_batch`] directly
-    /// to this helper.
+    /// Custom [`SmtHasher`] implementations can delegate [`SmtHasher::fold_buckets_batch`]
+    /// directly to this helper only when they share all three canonical rules:
+    /// - internal node rule `keccak256(left || right)`,
+    /// - canonical empty-node table (zero empty leaf `[0u8; 32]`), and
+    /// - the same uncompressed bucket fold.
+    ///
+    /// Custom hashers with different rules (including a nonzero empty leaf) should
+    /// keep the trait default so their empty-leaf and fold semantics are preserved.
     ///
     /// # Input Contract
     /// - `buckets.len() == out.len()`.
@@ -2118,7 +2123,20 @@ fn fold_bucket_chunk<H: SmtHasher>(
 ) {
     let mut pos: usize = 0;
     while pos < out_chunk.len() {
-        let take: usize = (out_chunk.len() - pos).min(FOLD_BATCH_BUCKETS);
+        let max_take: usize = (out_chunk.len() - pos).min(FOLD_BATCH_BUCKETS);
+        let mut take: usize = 0;
+        let mut batch_leaves: usize = 0;
+        while take < max_take {
+            let n: usize = leaves_chunk[pos + take].len();
+            if take > 0 && batch_leaves.saturating_add(n) > FOLD_BATCH_MAX_LEAVES {
+                break;
+            }
+            batch_leaves = batch_leaves.saturating_add(n);
+            take += 1;
+            if batch_leaves >= FOLD_BATCH_MAX_LEAVES {
+                break;
+            }
+        }
         for leaves in &mut leaves_chunk[pos..pos + take] {
             if !leaves.is_empty() {
                 leaves.sort_unstable_by_key(|(k, _)| *k);
@@ -2777,5 +2795,81 @@ mod tests {
         assert!((20..=30).contains(&b_100k), "got {b_100k}");
         let b_1m = recommended_bucket_capacity(1_000_000, 16, 1e-3).unwrap();
         assert!((35..=48).contains(&b_1m), "got {b_1m}");
+    }
+
+    #[test]
+    fn fold_bucket_chunk_enforces_leaf_budget_and_isolates_oversized_buckets() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct RecordingHasher {
+            inner: Keccak256Smt,
+            batches: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl SmtHasher for RecordingHasher {
+            fn hash_leaf(&self, smt_key: &[u8; 32], value: &[u8]) -> [u8; 32] {
+                self.inner.hash_leaf(smt_key, value)
+            }
+            fn hash_node(&self, depth: usize, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+                self.inner.hash_node(depth, left, right)
+            }
+            fn empty_node(&self, depth: usize) -> [u8; 32] {
+                self.inner.empty_node(depth)
+            }
+            fn hasher_id(&self) -> [u8; 32] {
+                self.inner.hasher_id()
+            }
+            fn fold_buckets_batch(
+                &self,
+                buckets: &[&[([u8; 32], [u8; 32])]],
+                cut_depth: usize,
+                out: &mut [[u8; 32]],
+            ) {
+                let total_leaves: usize = buckets.iter().map(|b| b.len()).sum();
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push((buckets.len(), total_leaves));
+                self.inner.fold_buckets_batch(buckets, cut_depth, out);
+            }
+        }
+
+        let make_bucket = |bucket_idx: usize, count: usize| -> Vec<([u8; 32], [u8; 32])> {
+            (0..count)
+                .map(|i| {
+                    let mut k = [0u8; 32];
+                    k[0] = bucket_idx as u8;
+                    k[24..32].copy_from_slice(&(i as u64).to_be_bytes());
+                    let mut v = [0u8; 32];
+                    v[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    (k, v)
+                })
+                .collect()
+        };
+
+        // Mix sparse buckets, dense buckets near the budget, and one oversized bucket.
+        let mut leaves: Vec<Vec<([u8; 32], [u8; 32])>> = vec![
+            make_bucket(0, 100),
+            make_bucket(1, 2000),
+            make_bucket(2, 2000), // 100 + 2000 + 2000 = 4100 > 4096 -> split before bucket 2
+            make_bucket(3, 5000), // oversized -> must fold alone
+            make_bucket(4, 0),    // must not be attached to bucket 3
+            make_bucket(5, 50),
+        ];
+        let mut out: Vec<[u8; 32]> = vec![[0u8; 32]; leaves.len()];
+        let spy = RecordingHasher {
+            inner: Keccak256Smt::new(),
+            batches: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        fold_bucket_chunk(&spy, 8, &mut out, &mut leaves);
+
+        let batches: Vec<(usize, usize)> = spy.batches.lock().unwrap().clone();
+        assert_eq!(
+            batches,
+            vec![(2, 2100), (1, 2000), (1, 5000), (2, 50)],
+            "unexpected batch partitioning: {batches:?}"
+        );
     }
 }

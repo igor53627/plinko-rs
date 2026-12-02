@@ -75,7 +75,7 @@ Criterion 4 of TASK-20 asks for this list. A line is either a property that was 
 | Machine code                            | Not verified. The source has no branch on a secret value; no tool checked the compiler output.                      |
 | Timing evidence                         | One statistical test of `SwapOrNotSrTee::inverse`, on one machine. No test of a full run.                           |
 | Multiplication in the round key         | Stays. The time of a multiplication depends on the operands on some CPUs. Not measured.                             |
-| AES                                     | Hardware AES, or the software code of the `aes` crate, which that crate states is constant-time. Not verified here. |
+| AES                                     | Hardware AES instructions for both key expansion (`aeskeygenassist` on x86-64, `vaeseq_u8` on AArch64) and rounds, or the software code of the `aes` crate, which that crate states is constant-time. Not verified here. |
 | Divisions                               | Only by public values: stage sizes (`n / 2`), bin ranges, the block index.                                          |
 | Stop on a PMNS overflow                 | Stays. See [PMNS Sampler In This Mode](#pmns-sampler-in-this-mode).                                                 |
 | `SwapOrNotTee` (one-level PRP)          | HintInit does not use it. Its round key is `AES(...) mod domain`: one division whose dividend depends on the key.   |

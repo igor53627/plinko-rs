@@ -1319,7 +1319,8 @@ impl LevelAccumulator {
                     bak_pos += b_take;
                 }
 
-                // Cap expanded per-block AES key schedules to ~360 KiB regardless of chunk block count.
+                // Cap expanded per-block AES key schedules per batch (~368 KiB for 2,048 ciphers
+                // on 64-bit hardware-AES targets, where `FastAes128` boxes its software fallback).
                 const SHARD_CIPHER_BATCH_BLOCKS: usize = 2048;
                 let mut batch_block_start: usize = block_start;
                 while batch_block_start < block_end {
