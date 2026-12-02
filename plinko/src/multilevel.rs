@@ -24,7 +24,7 @@ use aes::{Aes128, Block};
 use rand::Rng;
 
 use crate::checked_io::{u32_at, u64_at, HashingReader, HashingWriter, TrailerError};
-use crate::iprf::{Iprf, IprfTable, PrfKey128};
+use crate::iprf::{Iprf, IprfTable, PrfKey128, SrForwardKeys};
 
 /// Magic bytes for serialized multi-level hint sets.
 const MAGIC: &[u8; 8] = b"PLNKMLH1";
@@ -1024,6 +1024,7 @@ struct LocalParityBuf {
 
 enum LevelParityAccum {
     Local(Vec<LocalParityBuf>),
+    Sharded(LocalParityBuf),
     Atomic {
         reg: Vec<AtomicU64>,
         b0: Vec<AtomicU64>,
@@ -1059,45 +1060,66 @@ impl LevelAccumulator {
             .collect();
 
         let words: usize = record_size.div_ceil(8);
-        let workers: usize = effective_threads(threads, spec.num_blocks);
+        let workers: usize = effective_threads(threads, spec.num_blocks.max(spec.total_hints()));
         let level_bytes: usize = (spec.num_primary + 2 * spec.num_backup) * words * 8;
-        let use_local: bool = if spec.backend != LevelBackend::FlatAes {
-            false
-        } else if workers == 1 {
-            // Single-worker non-atomic buffer uses the same memory as AtomicU64 (no extra copies).
-            true
-        } else if level_bytes <= LOCAL_ACCUM_THRESHOLD_BYTES {
-            let total_worker_bytes: usize = workers.saturating_mul(level_bytes);
-            if total_worker_bytes <= *remaining_local_budget {
-                *remaining_local_budget -= total_worker_bytes;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
+
+        let new_local_buf = || LocalParityBuf {
+            reg: vec![0u64; spec.num_primary * words],
+            b0: vec![0u64; spec.num_backup * words],
+            b1: vec![0u64; spec.num_backup * words],
         };
 
-        let accum: LevelParityAccum = if use_local {
-            let bufs: Vec<LocalParityBuf> = (0..workers)
-                .map(|_| LocalParityBuf {
-                    reg: vec![0u64; spec.num_primary * words],
-                    b0: vec![0u64; spec.num_backup * words],
-                    b1: vec![0u64; spec.num_backup * words],
-                })
-                .collect();
-            LevelParityAccum::Local(bufs)
-        } else {
-            LevelParityAccum::Atomic {
-                reg: (0..spec.num_primary * words)
-                    .map(|_| AtomicU64::new(0))
-                    .collect(),
-                b0: (0..spec.num_backup * words)
-                    .map(|_| AtomicU64::new(0))
-                    .collect(),
-                b1: (0..spec.num_backup * words)
-                    .map(|_| AtomicU64::new(0))
-                    .collect(),
+        let accum: LevelParityAccum = match spec.backend {
+            LevelBackend::FlatAes => {
+                let block_workers: usize = effective_threads(threads, spec.num_blocks);
+                if block_workers == 1 {
+                    LevelParityAccum::Local(vec![new_local_buf()])
+                } else if level_bytes <= LOCAL_ACCUM_THRESHOLD_BYTES
+                    && spec.num_blocks > spec.total_hints()
+                {
+                    let total_worker_bytes: usize = block_workers.saturating_mul(level_bytes);
+                    if total_worker_bytes <= *remaining_local_budget {
+                        *remaining_local_budget -= total_worker_bytes;
+                        LevelParityAccum::Local(
+                            (0..block_workers).map(|_| new_local_buf()).collect(),
+                        )
+                    } else {
+                        LevelParityAccum::Sharded(new_local_buf())
+                    }
+                } else {
+                    LevelParityAccum::Sharded(new_local_buf())
+                }
+            }
+            LevelBackend::Iprf => {
+                let block_workers: usize = effective_threads(threads, spec.num_blocks);
+                let use_local: bool = if block_workers == 1 {
+                    true
+                } else if level_bytes <= LOCAL_ACCUM_THRESHOLD_BYTES {
+                    let total_worker_bytes: usize = block_workers.saturating_mul(level_bytes);
+                    if total_worker_bytes <= *remaining_local_budget {
+                        *remaining_local_budget -= total_worker_bytes;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if use_local {
+                    LevelParityAccum::Local((0..block_workers).map(|_| new_local_buf()).collect())
+                } else {
+                    LevelParityAccum::Atomic {
+                        reg: (0..spec.num_primary * words)
+                            .map(|_| AtomicU64::new(0))
+                            .collect(),
+                        b0: (0..spec.num_backup * words)
+                            .map(|_| AtomicU64::new(0))
+                            .collect(),
+                        b1: (0..spec.num_backup * words)
+                            .map(|_| AtomicU64::new(0))
+                            .collect(),
+                    }
+                }
             }
         };
 
@@ -1134,7 +1156,7 @@ impl LevelAccumulator {
         }
         let block_start: usize = entry_start / self.spec.block_size;
         let block_end: usize = entry_end.div_ceil(self.spec.block_size);
-        let chunk_workers: usize = effective_threads(self.workers, block_end - block_start);
+        let limit: usize = entry_end.min(num_entries);
 
         let spec: LevelSpec = self.spec;
         let r: usize = self.record_size;
@@ -1142,61 +1164,225 @@ impl LevelAccumulator {
         let block_key_cipher: &Aes128 = &self.block_key_cipher;
         let color_cipher: &Aes128 = &self.color_cipher;
         let selectors: &[u8] = &self.selectors;
-        let next_block: AtomicUsize = AtomicUsize::new(block_start);
 
         match &mut self.accum {
             LevelParityAccum::Local(bufs) => {
+                let chunk_workers: usize = effective_threads(bufs.len(), block_end - block_start);
+                let next_block: AtomicUsize = AtomicUsize::new(block_start);
                 let active_bufs: &mut [LocalParityBuf] = &mut bufs[..chunk_workers];
                 run_scoped_workers_mut(active_bufs, |buf| {
-                    let mut entry: Vec<u64> = vec![0u64; words];
+                    let mut iprf_scratch: IprfBlockScratch = IprfBlockScratch::new();
                     loop {
                         let block: usize = next_block.fetch_add(1, Ordering::Relaxed);
                         if block >= block_end {
                             break;
                         }
                         let key: PrfKey128 = derive_block_key_with(block_key_cipher, block);
-                        let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
                         let base_entry: usize = block * spec.block_size;
-
-                        flat_aes_scan_all(
-                            &cipher,
-                            spec.block_size,
-                            spec.total_hints(),
-                            |h, color, off| {
-                                let idx: usize = base_entry + off as usize;
-                                if idx >= entry_end || idx >= num_entries {
-                                    return;
-                                }
-                                let local_idx: usize = idx - entry_start;
-                                load_record_words(
-                                    &chunk[local_idx * r..(local_idx + 1) * r],
-                                    &mut entry,
+                        match spec.backend {
+                            LevelBackend::FlatAes => {
+                                let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
+                                flat_aes_scan_all(
+                                    &cipher,
+                                    spec.block_size,
+                                    spec.total_hints(),
+                                    |h, color, off| {
+                                        let j: usize = h as usize;
+                                        if j < spec.num_primary {
+                                            if color != selectors[j] {
+                                                return;
+                                            }
+                                            let idx: usize = base_entry + off as usize;
+                                            if idx >= limit {
+                                                return;
+                                            }
+                                            let local_idx: usize = idx - entry_start;
+                                            xor_record_bytes_into_words(
+                                                &mut buf.reg[j * words..(j + 1) * words],
+                                                &chunk[local_idx * r..(local_idx + 1) * r],
+                                            );
+                                        } else {
+                                            let idx: usize = base_entry + off as usize;
+                                            if idx >= limit {
+                                                return;
+                                            }
+                                            let local_idx: usize = idx - entry_start;
+                                            let b: usize = j - spec.num_primary;
+                                            let dst: &mut [u64] = if color == 0 {
+                                                &mut buf.b0[b * words..(b + 1) * words]
+                                            } else {
+                                                &mut buf.b1[b * words..(b + 1) * words]
+                                            };
+                                            xor_record_bytes_into_words(
+                                                dst,
+                                                &chunk[local_idx * r..(local_idx + 1) * r],
+                                            );
+                                        }
+                                    },
                                 );
-                                let j: usize = h as usize;
-                                if j < spec.num_primary {
-                                    if color == selectors[j] {
-                                        xor_words(&mut buf.reg[j * words..(j + 1) * words], &entry);
-                                    }
-                                } else {
-                                    let b: usize = j - spec.num_primary;
-                                    let dst: &mut [u64] = if color == 0 {
-                                        &mut buf.b0[b * words..(b + 1) * words]
-                                    } else {
-                                        &mut buf.b1[b * words..(b + 1) * words]
-                                    };
-                                    xor_words(dst, &entry);
+                            }
+                            LevelBackend::Iprf => {
+                                let valid_offsets: usize =
+                                    spec.block_size.min(limit.saturating_sub(base_entry));
+                                if valid_offsets == 0 {
+                                    continue;
                                 }
-                            },
-                        );
+                                let iprf: Iprf = Iprf::new(
+                                    key,
+                                    spec.total_hints() as u64,
+                                    spec.block_size as u64,
+                                );
+                                iprf_scratch.accumulate_local(
+                                    &iprf,
+                                    color_cipher,
+                                    selectors,
+                                    spec,
+                                    block,
+                                    base_entry,
+                                    valid_offsets,
+                                    entry_start,
+                                    chunk,
+                                    r,
+                                    words,
+                                    buf,
+                                );
+                            }
+                        }
                     }
                 });
             }
+            LevelParityAccum::Sharded(buf) => {
+                debug_assert_eq!(spec.backend, LevelBackend::FlatAes);
+
+                let shard_workers: usize =
+                    effective_threads(self.workers, spec.num_primary.max(spec.num_backup).max(1));
+                let reg_chunk: usize = spec.num_primary.div_ceil(shard_workers).max(1);
+                let bak_chunk: usize = spec.num_backup.div_ceil(shard_workers).max(1);
+
+                struct ShardSlice<'a> {
+                    reg_start: usize,
+                    reg_end: usize,
+                    reg: &'a mut [u64],
+                    bak_start: usize,
+                    bak_end: usize,
+                    b0: &'a mut [u64],
+                    b1: &'a mut [u64],
+                }
+
+                let mut reg_rem: &mut [u64] = &mut buf.reg;
+                let mut b0_rem: &mut [u64] = &mut buf.b0;
+                let mut b1_rem: &mut [u64] = &mut buf.b1;
+                let mut shards: Vec<ShardSlice<'_>> = Vec::with_capacity(shard_workers);
+                let mut reg_pos: usize = 0;
+                let mut bak_pos: usize = 0;
+
+                for _ in 0..shard_workers {
+                    let r_take: usize = reg_chunk.min(spec.num_primary - reg_pos);
+                    let (r_head, r_tail) = reg_rem.split_at_mut(r_take * words);
+                    reg_rem = r_tail;
+
+                    let b_take: usize = bak_chunk.min(spec.num_backup - bak_pos);
+                    let (b0_head, b0_tail) = b0_rem.split_at_mut(b_take * words);
+                    b0_rem = b0_tail;
+                    let (b1_head, b1_tail) = b1_rem.split_at_mut(b_take * words);
+                    b1_rem = b1_tail;
+
+                    if r_take > 0 || b_take > 0 {
+                        shards.push(ShardSlice {
+                            reg_start: reg_pos,
+                            reg_end: reg_pos + r_take,
+                            reg: r_head,
+                            bak_start: bak_pos,
+                            bak_end: bak_pos + b_take,
+                            b0: b0_head,
+                            b1: b1_head,
+                        });
+                    }
+                    reg_pos += r_take;
+                    bak_pos += b_take;
+                }
+
+                // Cap expanded per-block AES key schedules to ~360 KiB regardless of chunk block count.
+                const SHARD_CIPHER_BATCH_BLOCKS: usize = 2048;
+                let mut batch_block_start: usize = block_start;
+                while batch_block_start < block_end {
+                    let batch_count: usize =
+                        SHARD_CIPHER_BATCH_BLOCKS.min(block_end - batch_block_start);
+                    let block_ciphers: Vec<Aes128> = derive_block_ciphers_range(
+                        block_key_cipher,
+                        batch_block_start,
+                        batch_count,
+                        self.workers,
+                    );
+
+                    run_scoped_workers_mut(&mut shards, |shard| {
+                        for (local_b, cipher) in block_ciphers.iter().enumerate() {
+                            let base_entry: usize = (batch_block_start + local_b) * spec.block_size;
+                            if shard.reg_start < shard.reg_end {
+                                flat_aes_scan_range(
+                                    cipher,
+                                    spec.block_size,
+                                    shard.reg_start,
+                                    shard.reg_end,
+                                    |h, color, off| {
+                                        let j: usize = h as usize;
+                                        if color != selectors[j] {
+                                            return;
+                                        }
+                                        let idx: usize = base_entry + off as usize;
+                                        if idx >= limit {
+                                            return;
+                                        }
+                                        let local_idx: usize = idx - entry_start;
+                                        let local_j: usize = j - shard.reg_start;
+                                        xor_record_bytes_into_words(
+                                            &mut shard.reg[local_j * words..(local_j + 1) * words],
+                                            &chunk[local_idx * r..(local_idx + 1) * r],
+                                        );
+                                    },
+                                );
+                            }
+                            if shard.bak_start < shard.bak_end {
+                                let h_lo: usize = spec.num_primary + shard.bak_start;
+                                let h_hi: usize = spec.num_primary + shard.bak_end;
+                                flat_aes_scan_range(
+                                    cipher,
+                                    spec.block_size,
+                                    h_lo,
+                                    h_hi,
+                                    |h, color, off| {
+                                        let idx: usize = base_entry + off as usize;
+                                        if idx >= limit {
+                                            return;
+                                        }
+                                        let local_idx: usize = idx - entry_start;
+                                        let local_b: usize = (h as usize) - h_lo;
+                                        let dst: &mut [u64] = if color == 0 {
+                                            &mut shard.b0[local_b * words..(local_b + 1) * words]
+                                        } else {
+                                            &mut shard.b1[local_b * words..(local_b + 1) * words]
+                                        };
+                                        xor_record_bytes_into_words(
+                                            dst,
+                                            &chunk[local_idx * r..(local_idx + 1) * r],
+                                        );
+                                    },
+                                );
+                            }
+                        }
+                    });
+
+                    batch_block_start += batch_count;
+                }
+            }
             LevelParityAccum::Atomic { reg, b0, b1 } => {
+                let chunk_workers: usize = effective_threads(self.workers, block_end - block_start);
+                let next_block: AtomicUsize = AtomicUsize::new(block_start);
                 let reg_ref: &[AtomicU64] = reg;
                 let b0_ref: &[AtomicU64] = b0;
                 let b1_ref: &[AtomicU64] = b1;
                 run_scoped_workers(chunk_workers, || {
-                    let mut entry: Vec<u64> = vec![0u64; words];
+                    let mut iprf_scratch: IprfBlockScratch = IprfBlockScratch::new();
                     loop {
                         let block: usize = next_block.fetch_add(1, Ordering::Relaxed);
                         if block >= block_end {
@@ -1207,45 +1393,32 @@ impl LevelAccumulator {
 
                         match spec.backend {
                             LevelBackend::Iprf => {
+                                let valid_offsets: usize =
+                                    spec.block_size.min(limit.saturating_sub(base_entry));
+                                if valid_offsets == 0 {
+                                    continue;
+                                }
                                 let iprf: Iprf = Iprf::new(
                                     key,
                                     spec.total_hints() as u64,
                                     spec.block_size as u64,
                                 );
-                                let table: IprfTable<'_> = iprf.table();
-                                let max_off: usize = spec
-                                    .block_size
-                                    .min(entry_end.saturating_sub(base_entry))
-                                    .min(num_entries.saturating_sub(base_entry));
-                                for offset in 0..max_off {
-                                    let idx: usize = base_entry + offset;
-                                    let local_idx: usize = idx - entry_start;
-                                    load_record_words(
-                                        &chunk[local_idx * r..(local_idx + 1) * r],
-                                        &mut entry,
-                                    );
-                                    for h in table.inverse(offset as u64) {
-                                        let j: usize = h as usize;
-                                        let color: u8 =
-                                            iprf_color_bit_with(color_cipher, block, h as u32);
-                                        if j < spec.num_primary {
-                                            if color == selectors[j] {
-                                                xor_atomic(
-                                                    &reg_ref[j * words..(j + 1) * words],
-                                                    &entry,
-                                                );
-                                            }
-                                        } else {
-                                            let b: usize = j - spec.num_primary;
-                                            let dst: &[AtomicU64] = if color == 0 {
-                                                &b0_ref[b * words..(b + 1) * words]
-                                            } else {
-                                                &b1_ref[b * words..(b + 1) * words]
-                                            };
-                                            xor_atomic(dst, &entry);
-                                        }
-                                    }
-                                }
+                                iprf_scratch.accumulate_atomic(
+                                    &iprf,
+                                    color_cipher,
+                                    selectors,
+                                    spec,
+                                    block,
+                                    base_entry,
+                                    valid_offsets,
+                                    entry_start,
+                                    chunk,
+                                    r,
+                                    words,
+                                    reg_ref,
+                                    b0_ref,
+                                    b1_ref,
+                                );
                             }
                             LevelBackend::FlatAes => {
                                 let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
@@ -1254,31 +1427,36 @@ impl LevelAccumulator {
                                     spec.block_size,
                                     spec.total_hints(),
                                     |h, color, off| {
-                                        let idx: usize = base_entry + off as usize;
-                                        if idx >= entry_end || idx >= num_entries {
-                                            return;
-                                        }
-                                        let local_idx: usize = idx - entry_start;
-                                        load_record_words(
-                                            &chunk[local_idx * r..(local_idx + 1) * r],
-                                            &mut entry,
-                                        );
                                         let j: usize = h as usize;
                                         if j < spec.num_primary {
-                                            if color == selectors[j] {
-                                                xor_atomic(
-                                                    &reg_ref[j * words..(j + 1) * words],
-                                                    &entry,
-                                                );
+                                            if color != selectors[j] {
+                                                return;
                                             }
+                                            let idx: usize = base_entry + off as usize;
+                                            if idx >= limit {
+                                                return;
+                                            }
+                                            let local_idx: usize = idx - entry_start;
+                                            xor_record_bytes_atomic(
+                                                &reg_ref[j * words..(j + 1) * words],
+                                                &chunk[local_idx * r..(local_idx + 1) * r],
+                                            );
                                         } else {
+                                            let idx: usize = base_entry + off as usize;
+                                            if idx >= limit {
+                                                return;
+                                            }
+                                            let local_idx: usize = idx - entry_start;
                                             let b: usize = j - spec.num_primary;
                                             let dst: &[AtomicU64] = if color == 0 {
                                                 &b0_ref[b * words..(b + 1) * words]
                                             } else {
                                                 &b1_ref[b * words..(b + 1) * words]
                                             };
-                                            xor_atomic(dst, &entry);
+                                            xor_record_bytes_atomic(
+                                                dst,
+                                                &chunk[local_idx * r..(local_idx + 1) * r],
+                                            );
                                         }
                                     },
                                 );
@@ -1329,6 +1507,11 @@ impl LevelAccumulator {
                     store_words_into_bytes(&first.b0, words, r, &mut backup_parities_0);
                     store_words_into_bytes(&first.b1, words, r, &mut backup_parities_1);
                 }
+            }
+            LevelParityAccum::Sharded(buf) => {
+                store_words_into_bytes(&buf.reg, words, r, &mut primary_parities);
+                store_words_into_bytes(&buf.b0, words, r, &mut backup_parities_0);
+                store_words_into_bytes(&buf.b1, words, r, &mut backup_parities_1);
             }
             LevelParityAccum::Atomic { reg, b0, b1 } => {
                 store_atomic_into_bytes(&reg, words, r, &mut primary_parities);
@@ -3557,23 +3740,337 @@ fn flat_aes_inverse(
     }
 }
 
-/// Scans all `0..total_hints` via batched AES-128-CTR and invokes `f(hint_id, color, offset)`.
-fn flat_aes_scan_all(
+/// Number of 128-hint AES color blocks processed per forward iPRF window.
+///
+/// 32 * 128 = 4096 hints per window caps per-worker scratch memory to ~64 KiB
+/// regardless of total hint count while keeping SwapOrNotSr round-key overhead
+/// negligible.
+const IPRF_COLOR_WINDOW_GROUPS: usize = 32;
+const IPRF_WINDOW_HINTS: usize = IPRF_COLOR_WINDOW_GROUPS * 128;
+
+/// Reusable per-worker scratch for forward-filtered `LevelBackend::Iprf` accumulation.
+struct IprfBlockScratch {
+    color_buf: [u8; IPRF_COLOR_WINDOW_GROUPS * 16],
+    active_hints: Vec<u64>,
+    offsets: Vec<u64>,
+    sr_keys: SrForwardKeys,
+}
+
+impl IprfBlockScratch {
+    fn new() -> Self {
+        Self {
+            color_buf: [0u8; IPRF_COLOR_WINDOW_GROUPS * 16],
+            active_hints: Vec::with_capacity(IPRF_WINDOW_HINTS),
+            offsets: Vec::with_capacity(IPRF_WINDOW_HINTS),
+            sr_keys: SrForwardKeys::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_each_active_offset(
+        &mut self,
+        iprf: &Iprf,
+        color_cipher: &Aes128,
+        selectors: &[u8],
+        spec: LevelSpec,
+        block: usize,
+        mut on_primary: impl FnMut(usize, usize),
+        mut on_backup: impl FnMut(usize, u8, usize),
+    ) {
+        let total_hints: usize = spec.total_hints();
+        let total_groups: usize = total_hints.div_ceil(128);
+        let block_le: [u8; 8] = (block as u64).to_le_bytes();
+        let table: IprfTable<'_> = iprf.table();
+        table.prepare_forward_keys(&mut self.sr_keys);
+        let mut aes_batch: [Block; AES_BATCH_BLOCKS] = [Block::default(); AES_BATCH_BLOCKS];
+
+        let mut group_start: usize = 0;
+        while group_start < total_groups {
+            let window_groups: usize = IPRF_COLOR_WINDOW_GROUPS.min(total_groups - group_start);
+            let mut g_off: usize = 0;
+            while g_off < window_groups {
+                let count: usize = AES_BATCH_BLOCKS.min(window_groups - g_off);
+                for (i, blk) in aes_batch.iter_mut().take(count).enumerate() {
+                    blk[0..8].copy_from_slice(&block_le);
+                    blk[8..16].copy_from_slice(&((group_start + g_off + i) as u64).to_le_bytes());
+                }
+                color_cipher.encrypt_blocks(&mut aes_batch[..count]);
+                for (i, blk) in aes_batch.iter().take(count).enumerate() {
+                    let base: usize = (g_off + i) * 16;
+                    self.color_buf[base..base + 16].copy_from_slice(blk.as_slice());
+                }
+                g_off += count;
+            }
+
+            let h_lo: usize = group_start * 128;
+            let h_hi: usize = (h_lo + window_groups * 128).min(total_hints);
+            let primary_hi: usize = h_hi.min(spec.num_primary);
+
+            self.active_hints.clear();
+            if h_lo < primary_hi {
+                for (rel, &sel) in selectors[h_lo..primary_hi].iter().enumerate() {
+                    let color: u8 = (self.color_buf[rel >> 3] >> (rel & 7)) & 1;
+                    if color == sel {
+                        self.active_hints.push((h_lo + rel) as u64);
+                    }
+                }
+            }
+            let num_active_primary: usize = self.active_hints.len();
+
+            let backup_lo: usize = h_lo.max(spec.num_primary);
+            for h in backup_lo..h_hi {
+                self.active_hints.push(h as u64);
+            }
+
+            if !self.active_hints.is_empty() {
+                table.forward_batch_with_keys(
+                    &self.active_hints,
+                    &mut self.sr_keys,
+                    &mut self.offsets,
+                );
+                for idx in 0..num_active_primary {
+                    on_primary(self.active_hints[idx] as usize, self.offsets[idx] as usize);
+                }
+                for idx in num_active_primary..self.active_hints.len() {
+                    let h: usize = self.active_hints[idx] as usize;
+                    let rel: usize = h - h_lo;
+                    let color: u8 = (self.color_buf[rel >> 3] >> (rel & 7)) & 1;
+                    on_backup(h - spec.num_primary, color, self.offsets[idx] as usize);
+                }
+            }
+
+            group_start += window_groups;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_local(
+        &mut self,
+        iprf: &Iprf,
+        color_cipher: &Aes128,
+        selectors: &[u8],
+        spec: LevelSpec,
+        block: usize,
+        base_entry: usize,
+        valid_offsets: usize,
+        entry_start: usize,
+        chunk: &[u8],
+        r: usize,
+        words: usize,
+        buf: &mut LocalParityBuf,
+    ) {
+        if valid_offsets * 2 < spec.block_size {
+            let table: IprfTable<'_> = iprf.table();
+            for offset in 0..valid_offsets {
+                let local_idx: usize = (base_entry + offset) - entry_start;
+                let rec: &[u8] = &chunk[local_idx * r..(local_idx + 1) * r];
+                for h in table.inverse(offset as u64) {
+                    let j: usize = h as usize;
+                    let color: u8 = iprf_color_bit_with(color_cipher, block, h as u32);
+                    if j < spec.num_primary {
+                        if color == selectors[j] {
+                            xor_record_bytes_into_words(
+                                &mut buf.reg[j * words..(j + 1) * words],
+                                rec,
+                            );
+                        }
+                    } else {
+                        let b: usize = j - spec.num_primary;
+                        let dst: &mut [u64] = if color == 0 {
+                            &mut buf.b0[b * words..(b + 1) * words]
+                        } else {
+                            &mut buf.b1[b * words..(b + 1) * words]
+                        };
+                        xor_record_bytes_into_words(dst, rec);
+                    }
+                }
+            }
+            return;
+        }
+
+        self.for_each_active_offset(
+            iprf,
+            color_cipher,
+            selectors,
+            spec,
+            block,
+            |j, off| {
+                if off < valid_offsets {
+                    let local_idx: usize = (base_entry + off) - entry_start;
+                    xor_record_bytes_into_words(
+                        &mut buf.reg[j * words..(j + 1) * words],
+                        &chunk[local_idx * r..(local_idx + 1) * r],
+                    );
+                }
+            },
+            |b, color, off| {
+                if off < valid_offsets {
+                    let local_idx: usize = (base_entry + off) - entry_start;
+                    let dst: &mut [u64] = if color == 0 {
+                        &mut buf.b0[b * words..(b + 1) * words]
+                    } else {
+                        &mut buf.b1[b * words..(b + 1) * words]
+                    };
+                    xor_record_bytes_into_words(dst, &chunk[local_idx * r..(local_idx + 1) * r]);
+                }
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_atomic(
+        &mut self,
+        iprf: &Iprf,
+        color_cipher: &Aes128,
+        selectors: &[u8],
+        spec: LevelSpec,
+        block: usize,
+        base_entry: usize,
+        valid_offsets: usize,
+        entry_start: usize,
+        chunk: &[u8],
+        r: usize,
+        words: usize,
+        reg_ref: &[AtomicU64],
+        b0_ref: &[AtomicU64],
+        b1_ref: &[AtomicU64],
+    ) {
+        if valid_offsets * 2 < spec.block_size {
+            let table: IprfTable<'_> = iprf.table();
+            for offset in 0..valid_offsets {
+                let local_idx: usize = (base_entry + offset) - entry_start;
+                let rec: &[u8] = &chunk[local_idx * r..(local_idx + 1) * r];
+                for h in table.inverse(offset as u64) {
+                    let j: usize = h as usize;
+                    let color: u8 = iprf_color_bit_with(color_cipher, block, h as u32);
+                    if j < spec.num_primary {
+                        if color == selectors[j] {
+                            xor_record_bytes_atomic(&reg_ref[j * words..(j + 1) * words], rec);
+                        }
+                    } else {
+                        let b: usize = j - spec.num_primary;
+                        let dst: &[AtomicU64] = if color == 0 {
+                            &b0_ref[b * words..(b + 1) * words]
+                        } else {
+                            &b1_ref[b * words..(b + 1) * words]
+                        };
+                        xor_record_bytes_atomic(dst, rec);
+                    }
+                }
+            }
+            return;
+        }
+
+        self.for_each_active_offset(
+            iprf,
+            color_cipher,
+            selectors,
+            spec,
+            block,
+            |j, off| {
+                if off < valid_offsets {
+                    let local_idx: usize = (base_entry + off) - entry_start;
+                    xor_record_bytes_atomic(
+                        &reg_ref[j * words..(j + 1) * words],
+                        &chunk[local_idx * r..(local_idx + 1) * r],
+                    );
+                }
+            },
+            |b, color, off| {
+                if off < valid_offsets {
+                    let local_idx: usize = (base_entry + off) - entry_start;
+                    let dst: &[AtomicU64] = if color == 0 {
+                        &b0_ref[b * words..(b + 1) * words]
+                    } else {
+                        &b1_ref[b * words..(b + 1) * words]
+                    };
+                    xor_record_bytes_atomic(dst, &chunk[local_idx * r..(local_idx + 1) * r]);
+                }
+            },
+        );
+    }
+}
+
+/// Derives AES-128 ciphers for blocks `block_start..block_start + count`,
+/// batching block-key encryption and parallelizing key expansion when `count`
+/// is large.
+fn derive_block_ciphers_range(
+    block_key_cipher: &Aes128,
+    block_start: usize,
+    count: usize,
+    workers: usize,
+) -> Vec<Aes128> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut keys: Vec<Block> = vec![Block::default(); count];
+    let mut pos: usize = 0;
+    while pos < count {
+        let len: usize = AES_BATCH_BLOCKS.min(count - pos);
+        for (i, blk) in keys[pos..pos + len].iter_mut().enumerate() {
+            blk[0..8].copy_from_slice(&((block_start + pos + i) as u64).to_le_bytes());
+        }
+        block_key_cipher.encrypt_blocks(&mut keys[pos..pos + len]);
+        pos += len;
+    }
+
+    let expand_workers: usize = if count >= 256 {
+        effective_threads(workers, count / 64)
+    } else {
+        1
+    };
+    if expand_workers == 1 {
+        return keys.iter().map(Aes128::new).collect();
+    }
+
+    let chunk_len: usize = count.div_ceil(expand_workers);
+    let mut out_chunks: Vec<(usize, Vec<Aes128>)> = (0..expand_workers)
+        .filter_map(|t| {
+            let lo: usize = t * chunk_len;
+            if lo >= count {
+                None
+            } else {
+                Some((lo, Vec::new()))
+            }
+        })
+        .collect();
+    let keys_ref: &[Block] = &keys;
+    run_scoped_workers_mut(&mut out_chunks, |(lo, vec)| {
+        let hi: usize = (*lo + chunk_len).min(keys_ref.len());
+        vec.reserve(hi - *lo);
+        for k in &keys_ref[*lo..hi] {
+            vec.push(Aes128::new(k));
+        }
+    });
+    let mut ciphers: Vec<Aes128> = Vec::with_capacity(count);
+    for (_, mut chunk) in out_chunks {
+        ciphers.append(&mut chunk);
+    }
+    ciphers
+}
+
+/// Scans `hint_start..hint_end` via batched AES-128-CTR and invokes `f(hint_id, color, offset)`.
+fn flat_aes_scan_range(
     cipher: &Aes128,
     block_size: usize,
-    total_hints: usize,
+    hint_start: usize,
+    hint_end: usize,
     mut f: impl FnMut(u32, u8, u32),
 ) {
+    if hint_start >= hint_end {
+        return;
+    }
     let mask: u32 = (block_size - 1) as u32;
     let mut blocks: [Block; AES_BATCH_BLOCKS] = [Block::default(); AES_BATCH_BLOCKS];
 
     if block_size <= 32768 {
-        let total_aes_blocks: usize = total_hints.div_ceil(8);
         let mask16: u16 = mask as u16;
-        let mut blk_idx: usize = 0;
+        let first_blk: usize = hint_start / 8;
+        let last_blk: usize = (hint_end - 1) / 8 + 1;
+        let mut blk_idx: usize = first_blk;
 
-        while blk_idx < total_aes_blocks {
-            let count: usize = AES_BATCH_BLOCKS.min(total_aes_blocks - blk_idx);
+        while blk_idx < last_blk {
+            let count: usize = AES_BATCH_BLOCKS.min(last_blk - blk_idx);
             for (i, blk) in blocks.iter_mut().take(count).enumerate() {
                 blk.fill(0);
                 blk[0..8].copy_from_slice(&((blk_idx + i) as u64).to_le_bytes());
@@ -3582,8 +4079,9 @@ fn flat_aes_scan_all(
 
             for (i, blk) in blocks.iter().take(count).enumerate() {
                 let h_base: usize = (blk_idx + i) * 8;
-                let lanes: usize = 8.min(total_hints - h_base);
-                for lane in 0..lanes {
+                let lane_start: usize = hint_start.saturating_sub(h_base);
+                let lane_end: usize = 8.min(hint_end - h_base);
+                for lane in lane_start..lane_end {
                     let word: u16 = u16::from_le_bytes([blk[lane * 2], blk[lane * 2 + 1]]);
                     f(
                         (h_base + lane) as u32,
@@ -3595,11 +4093,12 @@ fn flat_aes_scan_all(
             blk_idx += count;
         }
     } else {
-        let total_aes_blocks: usize = total_hints.div_ceil(4);
-        let mut blk_idx: usize = 0;
+        let first_blk: usize = hint_start / 4;
+        let last_blk: usize = (hint_end - 1) / 4 + 1;
+        let mut blk_idx: usize = first_blk;
 
-        while blk_idx < total_aes_blocks {
-            let count: usize = AES_BATCH_BLOCKS.min(total_aes_blocks - blk_idx);
+        while blk_idx < last_blk {
+            let count: usize = AES_BATCH_BLOCKS.min(last_blk - blk_idx);
             for (i, blk) in blocks.iter_mut().take(count).enumerate() {
                 blk.fill(0);
                 blk[0..8].copy_from_slice(&((blk_idx + i) as u64).to_le_bytes());
@@ -3608,8 +4107,9 @@ fn flat_aes_scan_all(
 
             for (i, blk) in blocks.iter().take(count).enumerate() {
                 let h_base: usize = (blk_idx + i) * 4;
-                let lanes: usize = 4.min(total_hints - h_base);
-                for lane in 0..lanes {
+                let lane_start: usize = hint_start.saturating_sub(h_base);
+                let lane_end: usize = 4.min(hint_end - h_base);
+                for lane in lane_start..lane_end {
                     let base: usize = lane * 4;
                     let word: u32 = u32::from_le_bytes([
                         blk[base],
@@ -3623,6 +4123,16 @@ fn flat_aes_scan_all(
             blk_idx += count;
         }
     }
+}
+
+/// Scans all `0..total_hints` via batched AES-128-CTR and invokes `f(hint_id, color, offset)`.
+fn flat_aes_scan_all(
+    cipher: &Aes128,
+    block_size: usize,
+    total_hints: usize,
+    f: impl FnMut(u32, u8, u32),
+) {
+    flat_aes_scan_range(cipher, block_size, 0, total_hints, f);
 }
 
 /// Exact `Binomial(n, p)` sampler via geometric inter-arrival gaps (`O(E[K])` steps).
@@ -3702,24 +4212,33 @@ fn xor_words(dst: &mut [u64], src: &[u64]) {
 }
 
 #[inline]
-fn xor_atomic(dst: &[AtomicU64], src: &[u64]) {
-    for (d, &s) in dst.iter().zip(src.iter()) {
-        d.fetch_xor(s, Ordering::Relaxed);
-    }
-}
-
-#[inline]
-fn load_record_words(rec: &[u8], out: &mut [u64]) {
+fn xor_record_bytes_into_words(dst: &mut [u64], rec: &[u8]) {
     let full: usize = rec.len() / 8;
-    for (i, w) in out.iter_mut().take(full).enumerate() {
-        let base: usize = i * 8;
-        *w = u64::from_le_bytes(rec[base..base + 8].try_into().unwrap());
+    for (d, c) in dst[..full].iter_mut().zip(rec[..full * 8].chunks_exact(8)) {
+        *d ^= u64::from_le_bytes(c.try_into().expect("8-byte chunk"));
     }
     let rem: usize = rec.len() % 8;
     if rem > 0 {
         let mut tail: [u8; 8] = [0u8; 8];
         tail[..rem].copy_from_slice(&rec[full * 8..]);
-        out[full] = u64::from_le_bytes(tail);
+        dst[full] ^= u64::from_le_bytes(tail);
+    }
+}
+
+#[inline]
+fn xor_record_bytes_atomic(dst: &[AtomicU64], rec: &[u8]) {
+    let full: usize = rec.len() / 8;
+    for (d, c) in dst[..full].iter().zip(rec[..full * 8].chunks_exact(8)) {
+        d.fetch_xor(
+            u64::from_le_bytes(c.try_into().expect("8-byte chunk")),
+            Ordering::Relaxed,
+        );
+    }
+    let rem: usize = rec.len() % 8;
+    if rem > 0 {
+        let mut tail: [u8; 8] = [0u8; 8];
+        tail[..rem].copy_from_slice(&rec[full * 8..]);
+        dst[full].fetch_xor(u64::from_le_bytes(tail), Ordering::Relaxed);
     }
 }
 
@@ -5041,6 +5560,43 @@ mod tests {
                     expected: db.len(),
                     actual: db.len() + 1,
                 })
+            );
+        }
+    }
+
+    #[test]
+    fn sharded_flat_aes_matches_single_thread_across_unaligned_counts_and_sizes() {
+        // Choose num_blocks <= total_hints so multi-threaded FlatAes exercises LevelParityAccum::Sharded.
+        let num_entries: usize = 37;
+        let record_size: usize = 29; // non-multiple of 8
+        let spec = LevelSpec {
+            block_size: 8,
+            num_blocks: 5,   // partial final block (5 valid entries)
+            num_primary: 19, // non-multiple of 8 and non-multiple of worker count
+            num_backup: 13,  // non-multiple of 8 and non-multiple of worker count
+            backend: LevelBackend::FlatAes,
+        };
+        let params: MultiLevelParams =
+            MultiLevelParams::custom(num_entries, record_size, vec![spec]).unwrap();
+        let db: Vec<u8> = make_db(num_entries, record_size, 0x1234);
+        let seed: [u8; 32] = [0x99; 32];
+
+        let c1: MultiLevelClient =
+            MultiLevelClient::hint_init(params.clone(), &seed, &db, 1).unwrap();
+        for threads in [2usize, 3, 4, 8] {
+            let cm: MultiLevelClient =
+                MultiLevelClient::hint_init(params.clone(), &seed, &db, threads).unwrap();
+            assert_eq!(
+                cm.levels[0].primary_parities, c1.levels[0].primary_parities,
+                "primary mismatch at threads={threads}"
+            );
+            assert_eq!(
+                cm.levels[0].backup_parities_0, c1.levels[0].backup_parities_0,
+                "b0 mismatch at threads={threads}"
+            );
+            assert_eq!(
+                cm.levels[0].backup_parities_1, c1.levels[0].backup_parities_1,
+                "b1 mismatch at threads={threads}"
             );
         }
     }

@@ -209,6 +209,31 @@ impl SubsetPrf {
         self.select(hint_id, block) < cutoff
     }
 
+    /// Writes the select values of `block` for consecutive hint IDs
+    /// `start_hint_id..start_hint_id + out.len()` into `out`, using batched AES
+    /// encryption.
+    ///
+    /// Element `i` of `out` equals `self.select(start_hint_id + i as u64, block)`.
+    pub fn select_batch_for_block(&self, start_hint_id: u64, block: usize, out: &mut [u32]) {
+        let group: usize = block / VALUES_PER_AES_BLOCK;
+        let word_idx: usize = block % VALUES_PER_AES_BLOCK;
+        let mut batch = [GenericArray::from([0u8; 16]); BATCH_AES_BLOCKS];
+
+        let mut offset: usize = 0;
+        while offset < out.len() {
+            let len: usize = BATCH_AES_BLOCKS.min(out.len() - offset);
+            for (i, aes_block) in batch.iter_mut().enumerate().take(len) {
+                *aes_block =
+                    GenericArray::from(aes_input(start_hint_id + (offset + i) as u64, group));
+            }
+            self.cipher.encrypt_blocks(&mut batch[..len]);
+            for (i, aes_block) in batch.iter().enumerate().take(len) {
+                out[offset + i] = word_of(aes_block.as_slice(), word_idx);
+            }
+            offset += len;
+        }
+    }
+
     /// Writes the select values of blocks `0..num_blocks` for hint `hint_id` into `values`.
     pub fn select_values(&self, hint_id: u64, num_blocks: usize, values: &mut Vec<u32>) {
         values.clear();
@@ -513,6 +538,22 @@ mod tests {
                         "num_blocks {num_blocks}, subset_size {subset_size}, hint {hint_id}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn select_batch_for_block_matches_scalar_select() {
+        let prf: SubsetPrf = SubsetPrf::new(&[0x42u8; 32]);
+        for block in [0usize, 1, 3, 4, 7, 19] {
+            for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 65] {
+                let start: u64 = 13;
+                let mut batch: Vec<u32> = vec![0u32; len];
+                prf.select_batch_for_block(start, block, &mut batch);
+                let scalar: Vec<u32> = (0..len)
+                    .map(|i| prf.select(start + i as u64, block))
+                    .collect();
+                assert_eq!(batch, scalar, "block={block} len={len}");
             }
         }
     }
