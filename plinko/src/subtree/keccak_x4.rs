@@ -188,7 +188,7 @@ mod x86_avx512 {
     use super::*;
     use core::arch::x86_64::*;
 
-    #[inline]
+    #[inline(never)]
     #[target_feature(enable = "avx512f")]
     unsafe fn keccak_f1600_x8(a: &mut [__m512i; 25]) {
         // 0x96 = a ^ b ^ c; 0xD2 = a ^ (!b & c)
@@ -292,41 +292,42 @@ mod x86_avx512 {
     }
 
     #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn fold_solo(
-        sorted_leaves: &[([u8; 32], [u8; 32])],
+    pub(super) unsafe fn fold_solo_ordered(
+        leaves: &mut [([u8; 32], [u8; 32])],
         solo_tops: &[usize],
+        order: &[usize],
         empty_words: &[[u64; 4]; 257],
-        folded: &mut Vec<([u8; 32], [u8; 32])>,
     ) {
         let zero = _mm512_setzero_si512();
         let dom = _mm512_set1_epi64(KECCAK_DOMAIN_SEP as i64);
         let pad = _mm512_set1_epi64(KECCAK_PAD_FINAL as i64);
 
-        let n: usize = sorted_leaves.len();
+        let n: usize = order.len();
         let mut i: usize = 0;
         while i < n {
             let rem: usize = n - i;
             if rem == 1 {
+                let idx: usize = order[i];
                 let words: [u64; 4] = hash_solo_scalar(
-                    &sorted_leaves[i].0,
-                    bytes_to_u64x4(&sorted_leaves[i].1),
+                    &leaves[idx].0,
+                    bytes_to_u64x4(&leaves[idx].1),
                     256,
-                    solo_tops[i],
+                    solo_tops[idx],
                     empty_words,
                 );
-                folded.push((sorted_leaves[i].0, u64x4_to_bytes(&words)));
+                leaves[idx].1 = u64x4_to_bytes(&words);
                 break;
             }
 
             let lanes: usize = rem.min(8);
             let mut top_max: usize = 0;
-            for l in 0..lanes {
-                top_max = top_max.max(solo_tops[i + l]);
-            }
-
+            let mut keys_buf: [[u8; 32]; 8] = [[0u8; 32]; 8];
             let mut init_words: [[u64; 8]; 4] = [[0u64; 8]; 4];
             for l in 0..lanes {
-                let hw: [u64; 4] = bytes_to_u64x4(&sorted_leaves[i + l].1);
+                let idx: usize = order[i + l];
+                top_max = top_max.max(solo_tops[idx]);
+                keys_buf[l] = leaves[idx].0;
+                let hw: [u64; 4] = bytes_to_u64x4(&leaves[idx].1);
                 for w in 0..4 {
                     init_words[w][l] = hw[w];
                 }
@@ -341,8 +342,8 @@ mod x86_avx512 {
             for d in (top_max..256).rev() {
                 let empty: [u64; 4] = empty_words[d + 1];
                 let mut bitmask: u8 = 0;
-                for l in 0..lanes {
-                    bitmask |= bit_at(&sorted_leaves[i + l].0, d) << l;
+                for (l, key) in keys_buf.iter().enumerate().take(lanes) {
+                    bitmask |= bit_at(key, d) << l;
                 }
                 let mut state: [__m512i; 25] = [zero; 25];
                 for w in 0..4 {
@@ -362,23 +363,24 @@ mod x86_avx512 {
                 _mm512_storeu_si512(out_words[w].as_mut_ptr().cast(), cur[w]);
             }
             for l in 0..lanes {
+                let idx: usize = order[i + l];
                 let mut lane_words: [u64; 4] = [
                     out_words[0][l],
                     out_words[1][l],
                     out_words[2][l],
                     out_words[3][l],
                 ];
-                let target_top: usize = solo_tops[i + l];
+                let target_top: usize = solo_tops[idx];
                 if target_top < top_max {
                     lane_words = hash_solo_scalar(
-                        &sorted_leaves[i + l].0,
+                        &keys_buf[l],
                         lane_words,
                         top_max,
                         target_top,
                         empty_words,
                     );
                 }
-                folded.push((sorted_leaves[i + l].0, u64x4_to_bytes(&lane_words)));
+                leaves[idx].1 = u64x4_to_bytes(&lane_words);
             }
             i += lanes;
         }
@@ -497,41 +499,42 @@ mod x86_avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn fold_solo(
-        sorted_leaves: &[([u8; 32], [u8; 32])],
+    pub(super) unsafe fn fold_solo_ordered(
+        leaves: &mut [([u8; 32], [u8; 32])],
         solo_tops: &[usize],
+        order: &[usize],
         empty_words: &[[u64; 4]; 257],
-        folded: &mut Vec<([u8; 32], [u8; 32])>,
     ) {
         let zero = _mm256_setzero_si256();
         let dom = _mm256_set1_epi64x(KECCAK_DOMAIN_SEP as i64);
         let pad = _mm256_set1_epi64x(KECCAK_PAD_FINAL as i64);
 
-        let n: usize = sorted_leaves.len();
+        let n: usize = order.len();
         let mut i: usize = 0;
         while i < n {
             let rem: usize = n - i;
             if rem == 1 {
+                let idx: usize = order[i];
                 let words: [u64; 4] = hash_solo_scalar(
-                    &sorted_leaves[i].0,
-                    bytes_to_u64x4(&sorted_leaves[i].1),
+                    &leaves[idx].0,
+                    bytes_to_u64x4(&leaves[idx].1),
                     256,
-                    solo_tops[i],
+                    solo_tops[idx],
                     empty_words,
                 );
-                folded.push((sorted_leaves[i].0, u64x4_to_bytes(&words)));
+                leaves[idx].1 = u64x4_to_bytes(&words);
                 break;
             }
 
             let lanes: usize = rem.min(4);
             let mut top_max: usize = 0;
-            for l in 0..lanes {
-                top_max = top_max.max(solo_tops[i + l]);
-            }
-
+            let mut keys_buf: [[u8; 32]; 4] = [[0u8; 32]; 4];
             let mut init_words: [[u64; 4]; 4] = [[0u64; 4]; 4];
             for l in 0..lanes {
-                let hw: [u64; 4] = bytes_to_u64x4(&sorted_leaves[i + l].1);
+                let idx: usize = order[i + l];
+                top_max = top_max.max(solo_tops[idx]);
+                keys_buf[l] = leaves[idx].0;
+                let hw: [u64; 4] = bytes_to_u64x4(&leaves[idx].1);
                 for w in 0..4 {
                     init_words[w][l] = hw[w];
                 }
@@ -546,9 +549,8 @@ mod x86_avx2 {
             for d in (top_max..256).rev() {
                 let empty: [u64; 4] = empty_words[d + 1];
                 let mut mask_arr: [i64; 4] = [0i64; 4];
-                for l in 0..lanes {
-                    mask_arr[l] =
-                        u64::from(bit_at(&sorted_leaves[i + l].0, d)).wrapping_neg() as i64;
+                for (slot, key) in mask_arr.iter_mut().zip(&keys_buf).take(lanes) {
+                    *slot = u64::from(bit_at(key, d)).wrapping_neg() as i64;
                 }
                 let mask = _mm256_loadu_si256(mask_arr.as_ptr().cast());
                 let mut state: [__m256i; 25] = [zero; 25];
@@ -568,23 +570,24 @@ mod x86_avx2 {
                 _mm256_storeu_si256(out_words[w].as_mut_ptr().cast(), cur[w]);
             }
             for l in 0..lanes {
+                let idx: usize = order[i + l];
                 let mut lane_words: [u64; 4] = [
                     out_words[0][l],
                     out_words[1][l],
                     out_words[2][l],
                     out_words[3][l],
                 ];
-                let target_top: usize = solo_tops[i + l];
+                let target_top: usize = solo_tops[idx];
                 if target_top < top_max {
                     lane_words = hash_solo_scalar(
-                        &sorted_leaves[i + l].0,
+                        &keys_buf[l],
                         lane_words,
                         top_max,
                         target_top,
                         empty_words,
                     );
                 }
-                folded.push((sorted_leaves[i + l].0, u64x4_to_bytes(&lane_words)));
+                leaves[idx].1 = u64x4_to_bytes(&lane_words);
             }
             i += lanes;
         }
@@ -600,7 +603,7 @@ mod arm_sha3 {
     use super::*;
     use core::arch::aarch64::*;
 
-    #[inline]
+    #[inline(never)]
     #[target_feature(enable = "sha3")]
     unsafe fn keccak_f1600_x2_sha3(a: &mut [uint64x2_t; 25]) {
         for &rc in &RC {
@@ -678,22 +681,26 @@ mod arm_sha3 {
     }
 
     #[target_feature(enable = "sha3")]
-    pub(super) unsafe fn fold_solo(
-        sorted_leaves: &[([u8; 32], [u8; 32])],
+    pub(super) unsafe fn fold_solo_ordered(
+        leaves: &mut [([u8; 32], [u8; 32])],
         solo_tops: &[usize],
+        order: &[usize],
         empty_words: &[[u64; 4]; 257],
-        folded: &mut Vec<([u8; 32], [u8; 32])>,
     ) {
         let zero = vdupq_n_u64(0);
         let dom = vdupq_n_u64(KECCAK_DOMAIN_SEP);
         let pad = vdupq_n_u64(KECCAK_PAD_FINAL);
 
-        let n: usize = sorted_leaves.len();
+        let n: usize = order.len();
         let mut i: usize = 0;
         while i + 2 <= n {
-            let top_max: usize = solo_tops[i].max(solo_tops[i + 1]);
-            let h0: [u64; 4] = bytes_to_u64x4(&sorted_leaves[i].1);
-            let h1: [u64; 4] = bytes_to_u64x4(&sorted_leaves[i + 1].1);
+            let idx0: usize = order[i];
+            let idx1: usize = order[i + 1];
+            let top_max: usize = solo_tops[idx0].max(solo_tops[idx1]);
+            let k0: [u8; 32] = leaves[idx0].0;
+            let k1: [u8; 32] = leaves[idx1].0;
+            let h0: [u64; 4] = bytes_to_u64x4(&leaves[idx0].1);
+            let h1: [u64; 4] = bytes_to_u64x4(&leaves[idx1].1);
 
             let mut cur: [uint64x2_t; 4] = [
                 vld1q_u64([h0[0], h1[0]].as_ptr()),
@@ -705,8 +712,8 @@ mod arm_sha3 {
             for d in (top_max..256).rev() {
                 let empty: [u64; 4] = empty_words[d + 1];
                 let mask_arr: [u64; 2] = [
-                    u64::from(bit_at(&sorted_leaves[i].0, d)).wrapping_neg(),
-                    u64::from(bit_at(&sorted_leaves[i + 1].0, d)).wrapping_neg(),
+                    u64::from(bit_at(&k0, d)).wrapping_neg(),
+                    u64::from(bit_at(&k1, d)).wrapping_neg(),
                 ];
                 let mask = vld1q_u64(mask_arr.as_ptr());
                 let mut state: [uint64x2_t; 25] = [zero; 25];
@@ -726,52 +733,53 @@ mod arm_sha3 {
             for w in 0..4 {
                 vst1q_u64(out_words[w].as_mut_ptr(), cur[w]);
             }
-            for l in 0..2 {
+            for (l, (idx, key)) in [(idx0, &k0), (idx1, &k1)].into_iter().enumerate() {
                 let mut lane_words: [u64; 4] = [
                     out_words[0][l],
                     out_words[1][l],
                     out_words[2][l],
                     out_words[3][l],
                 ];
-                let target_top: usize = solo_tops[i + l];
+                let target_top: usize = solo_tops[idx];
                 if target_top < top_max {
-                    lane_words = hash_solo_scalar(
-                        &sorted_leaves[i + l].0,
-                        lane_words,
-                        top_max,
-                        target_top,
-                        empty_words,
-                    );
+                    lane_words =
+                        hash_solo_scalar(key, lane_words, top_max, target_top, empty_words);
                 }
-                folded.push((sorted_leaves[i + l].0, u64x4_to_bytes(&lane_words)));
+                leaves[idx].1 = u64x4_to_bytes(&lane_words);
             }
             i += 2;
         }
 
         while i < n {
+            let idx: usize = order[i];
             let words: [u64; 4] = hash_solo_scalar(
-                &sorted_leaves[i].0,
-                bytes_to_u64x4(&sorted_leaves[i].1),
+                &leaves[idx].0,
+                bytes_to_u64x4(&leaves[idx].1),
                 256,
-                solo_tops[i],
+                solo_tops[idx],
                 empty_words,
             );
-            folded.push((sorted_leaves[i].0, u64x4_to_bytes(&words)));
+            leaves[idx].1 = u64x4_to_bytes(&words);
             i += 1;
         }
     }
 }
 
-fn fold_solo_scalar_all(
-    sorted_leaves: &[([u8; 32], [u8; 32])],
+fn fold_solo_scalar_ordered(
+    leaves: &mut [([u8; 32], [u8; 32])],
     solo_tops: &[usize],
+    order: &[usize],
     empty_words: &[[u64; 4]; 257],
-    folded: &mut Vec<([u8; 32], [u8; 32])>,
 ) {
-    for (leaf, &top) in sorted_leaves.iter().zip(solo_tops.iter()) {
-        let words: [u64; 4] =
-            hash_solo_scalar(&leaf.0, bytes_to_u64x4(&leaf.1), 256, top, empty_words);
-        folded.push((leaf.0, u64x4_to_bytes(&words)));
+    for &idx in order {
+        let words: [u64; 4] = hash_solo_scalar(
+            &leaves[idx].0,
+            bytes_to_u64x4(&leaves[idx].1),
+            256,
+            solo_tops[idx],
+            empty_words,
+        );
+        leaves[idx].1 = u64x4_to_bytes(&words);
     }
 }
 
@@ -810,6 +818,149 @@ fn fold_prefolded(
     keccak256_pair_fast(&left, &right)
 }
 
+fn dispatch_fold_solo_ordered(
+    leaves: &mut [([u8; 32], [u8; 32])],
+    solo_tops: &[usize],
+    order: &[usize],
+    empty_words: &[[u64; 4]; 257],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: CPU feature `avx512f` checked immediately above.
+            unsafe {
+                x86_avx512::fold_solo_ordered(leaves, solo_tops, order, empty_words);
+            }
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature `avx2` checked immediately above.
+            unsafe {
+                x86_avx2::fold_solo_ordered(leaves, solo_tops, order, empty_words);
+            }
+            return;
+        }
+        fold_solo_scalar_ordered(leaves, solo_tops, order, empty_words);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha3") {
+            // SAFETY: CPU feature `sha3` checked immediately above.
+            unsafe {
+                arm_sha3::fold_solo_ordered(leaves, solo_tops, order, empty_words);
+            }
+            return;
+        }
+        fold_solo_scalar_ordered(leaves, solo_tops, order, empty_words);
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        fold_solo_scalar_ordered(leaves, solo_tops, order, empty_words);
+    }
+}
+
+/// Folds multiple buckets' strictly sorted `(smt_key, leaf_hash)` slices up to
+/// `cut_depth` in one cross-bucket SIMD batch, grouping leaves by solo-suffix
+/// height (`solo_top`) so vector lanes stay full and aligned across buckets.
+///
+/// Keys within each bucket must be strictly sorted and share their first
+/// `cut_depth` bits (different buckets may have different prefixes).
+pub(super) fn fold_keccak_buckets_batch(
+    hasher: &Keccak256Smt,
+    empty_words: &[[u64; 4]; 257],
+    buckets: &[&[([u8; 32], [u8; 32])]],
+    cut_depth: usize,
+    out: &mut [[u8; 32]],
+) {
+    assert_eq!(buckets.len(), out.len());
+    let empty_cut: [u8; 32] = hasher.empty_node(cut_depth);
+    let total_leaves: usize = buckets.iter().map(|b| b.len()).sum();
+    if total_leaves == 0 {
+        out.fill(empty_cut);
+        return;
+    }
+    if total_leaves == 1 {
+        for (leaves, dst) in buckets.iter().zip(out.iter_mut()) {
+            if leaves.is_empty() {
+                *dst = empty_cut;
+            } else {
+                let cur: [u64; 4] = hash_solo_scalar(
+                    &leaves[0].0,
+                    bytes_to_u64x4(&leaves[0].1),
+                    256,
+                    cut_depth,
+                    empty_words,
+                );
+                *dst = u64x4_to_bytes(&cur);
+            }
+        }
+        return;
+    }
+
+    let mut flat_leaves: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(total_leaves);
+    let mut solo_tops: Vec<usize> = Vec::with_capacity(total_leaves);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(buckets.len());
+
+    for &leaves in buckets {
+        let start: usize = flat_leaves.len();
+        let n: usize = leaves.len();
+        flat_leaves.extend_from_slice(leaves);
+        if n == 1 {
+            solo_tops.push(cut_depth);
+        } else if n > 1 {
+            for i in 0..n {
+                let left_lcp: usize = if i > 0 {
+                    lcp_bits(&leaves[i - 1].0, &leaves[i].0)
+                } else {
+                    0
+                };
+                let right_lcp: usize = if i + 1 < n {
+                    lcp_bits(&leaves[i].0, &leaves[i + 1].0)
+                } else {
+                    0
+                };
+                solo_tops.push((left_lcp.max(right_lcp) + 1).max(cut_depth));
+            }
+        }
+        ranges.push((start, n));
+    }
+
+    // Exact O(total_leaves) counting sort by solo_top so consecutive SIMD lanes
+    // share the same solo-suffix height with minimal scalar tail work.
+    let mut counts: [usize; 257] = [0; 257];
+    for &top in &solo_tops {
+        counts[top] += 1;
+    }
+    let mut offsets: [usize; 257] = [0; 257];
+    let mut acc: usize = 0;
+    for t in 0..=256 {
+        offsets[t] = acc;
+        acc += counts[t];
+    }
+    let mut order: Vec<usize> = vec![0; total_leaves];
+    for (idx, &top) in solo_tops.iter().enumerate() {
+        order[offsets[top]] = idx;
+        offsets[top] += 1;
+    }
+
+    dispatch_fold_solo_ordered(&mut flat_leaves, &solo_tops, &order, empty_words);
+
+    for (dst, (start, len)) in out.iter_mut().zip(ranges) {
+        *dst = match len {
+            0 => empty_cut,
+            1 => flat_leaves[start].1,
+            _ => fold_prefolded(
+                hasher,
+                &flat_leaves[start..start + len],
+                &solo_tops[start..start + len],
+                cut_depth,
+            ),
+        };
+    }
+}
+
 /// Folds a strictly sorted slice of `(smt_key, leaf_hash)` pairs sharing the
 /// top `cut_depth` bits into their Keccak-256 SMT subtree root using
 /// runtime-dispatched SIMD Keccak-f[1600] over all leaves' independent solo
@@ -820,73 +971,15 @@ pub(super) fn fold_keccak_bucket_leaves(
     sorted_leaves: &[([u8; 32], [u8; 32])],
     cut_depth: usize,
 ) -> [u8; 32] {
-    let n: usize = sorted_leaves.len();
-    if n == 0 {
-        return hasher.empty_node(cut_depth);
-    }
-    if n == 1 {
-        let cur: [u64; 4] = hash_solo_scalar(
-            &sorted_leaves[0].0,
-            bytes_to_u64x4(&sorted_leaves[0].1),
-            256,
-            cut_depth,
-            empty_words,
-        );
-        return u64x4_to_bytes(&cur);
-    }
-
-    let mut solo_tops: Vec<usize> = Vec::with_capacity(n);
-    for i in 0..n {
-        let left_lcp: usize = if i > 0 {
-            lcp_bits(&sorted_leaves[i - 1].0, &sorted_leaves[i].0)
-        } else {
-            0
-        };
-        let right_lcp: usize = if i + 1 < n {
-            lcp_bits(&sorted_leaves[i].0, &sorted_leaves[i + 1].0)
-        } else {
-            0
-        };
-        solo_tops.push((left_lcp.max(right_lcp) + 1).max(cut_depth));
-    }
-
-    let mut folded: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(n);
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx512f") {
-            // SAFETY: CPU feature `avx512f` checked immediately above.
-            unsafe {
-                x86_avx512::fold_solo(sorted_leaves, &solo_tops, empty_words, &mut folded);
-            }
-        } else if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature `avx2` checked immediately above.
-            unsafe {
-                x86_avx2::fold_solo(sorted_leaves, &solo_tops, empty_words, &mut folded);
-            }
-        } else {
-            fold_solo_scalar_all(sorted_leaves, &solo_tops, empty_words, &mut folded);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("sha3") {
-            // SAFETY: CPU feature `sha3` checked immediately above.
-            unsafe {
-                arm_sha3::fold_solo(sorted_leaves, &solo_tops, empty_words, &mut folded);
-            }
-        } else {
-            fold_solo_scalar_all(sorted_leaves, &solo_tops, empty_words, &mut folded);
-        }
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        fold_solo_scalar_all(sorted_leaves, &solo_tops, empty_words, &mut folded);
-    }
-
-    fold_prefolded(hasher, &folded, &solo_tops, cut_depth)
+    let mut root: [u8; 32] = [0u8; 32];
+    fold_keccak_buckets_batch(
+        hasher,
+        empty_words,
+        &[sorted_leaves],
+        cut_depth,
+        std::slice::from_mut(&mut root),
+    );
+    root
 }
 
 #[cfg(test)]
@@ -983,12 +1076,13 @@ mod tests {
             };
             solo_tops.push((l.max(r) + 1).max(16));
         }
-        let mut scalar_folded: Vec<([u8; 32], [u8; 32])> = Vec::new();
-        fold_solo_scalar_all(
-            &edge_leaves,
-            &solo_tops,
-            &super::super::keccak_empty_tables().u64s,
+        let mut scalar_folded: Vec<([u8; 32], [u8; 32])> = edge_leaves.clone();
+        let identity_order: Vec<usize> = (0..edge_leaves.len()).collect();
+        fold_solo_scalar_ordered(
             &mut scalar_folded,
+            &solo_tops,
+            &identity_order,
+            &super::super::keccak_empty_tables().u64s,
         );
         assert_eq!(
             fold_prefolded(&smt, &scalar_folded, &solo_tops, 16),
@@ -997,13 +1091,13 @@ mod tests {
         );
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            let mut avx2_folded: Vec<([u8; 32], [u8; 32])> = Vec::new();
+            let mut avx2_folded: Vec<([u8; 32], [u8; 32])> = edge_leaves.clone();
             unsafe {
-                x86_avx2::fold_solo(
-                    &edge_leaves,
-                    &solo_tops,
-                    &super::super::keccak_empty_tables().u64s,
+                x86_avx2::fold_solo_ordered(
                     &mut avx2_folded,
+                    &solo_tops,
+                    &identity_order,
+                    &super::super::keccak_empty_tables().u64s,
                 );
             }
             assert_eq!(
@@ -1042,20 +1136,77 @@ mod tests {
                 .collect();
             assert!(deep_tops.iter().all(|&t| t < 256));
             let deep_expected: [u8; 32] = fold_sorted_subtree(&smt, &deep_leaves, 16);
-            avx2_folded.clear();
+            let mut avx2_deep: Vec<([u8; 32], [u8; 32])> = deep_leaves.clone();
+            let deep_order: Vec<usize> = (0..deep_leaves.len()).collect();
             unsafe {
-                x86_avx2::fold_solo(
-                    &deep_leaves,
+                x86_avx2::fold_solo_ordered(
+                    &mut avx2_deep,
                     &deep_tops,
+                    &deep_order,
                     &super::super::keccak_empty_tables().u64s,
-                    &mut avx2_folded,
                 );
             }
             assert_eq!(
-                fold_prefolded(&smt, &avx2_folded, &deep_tops, 16),
+                fold_prefolded(&smt, &avx2_deep, &deep_tops, 16),
                 deep_expected,
                 "avx2 path mismatch (deep solo suffixes)"
             );
         }
+    }
+
+    #[test]
+    fn fold_keccak_buckets_batch_matches_reference_across_mixed_buckets() {
+        let smt: Keccak256Smt = Keccak256Smt::new();
+        let cut_depth: usize = 6;
+        // Mix of empty, 1-leaf, 2-leaf, 3-leaf, 5-leaf, 8-leaf, 9-leaf, and 13-leaf buckets.
+        let sizes: [usize; 12] = [0, 1, 0, 1, 2, 1, 3, 5, 8, 9, 1, 13];
+        let mut buckets_owned: Vec<Vec<([u8; 32], [u8; 32])>> = Vec::with_capacity(sizes.len());
+        for (b_idx, &cnt) in sizes.iter().enumerate() {
+            let mut leaves: Vec<([u8; 32], [u8; 32])> = (0..cnt)
+                .map(|i| {
+                    let mut key: [u8; 32] =
+                        *blake3::hash(&((b_idx as u64) * 10_000 + i as u64).to_le_bytes())
+                            .as_bytes();
+                    key[0] = ((b_idx as u8) << 2) | (key[0] & 0x03);
+                    let val: [u8; 32] =
+                        *blake3::hash(&((b_idx as u64) * 99_991 + i as u64 + 7).to_le_bytes())
+                            .as_bytes();
+                    (key, val)
+                })
+                .collect();
+            leaves.sort_unstable_by_key(|(k, _)| *k);
+            buckets_owned.push(leaves);
+        }
+
+        let bucket_refs: Vec<&[([u8; 32], [u8; 32])]> =
+            buckets_owned.iter().map(Vec::as_slice).collect();
+        let mut batch_out: Vec<[u8; 32]> = vec![[0u8; 32]; bucket_refs.len()];
+        Keccak256Smt::fold_leaves_batch(&bucket_refs, cut_depth, &mut batch_out);
+
+        for (b_idx, (leaves, &actual)) in buckets_owned.iter().zip(batch_out.iter()).enumerate() {
+            let expected: [u8; 32] = fold_sorted_subtree(&smt, leaves, cut_depth);
+            assert_eq!(
+                actual,
+                expected,
+                "batch root mismatch for bucket {b_idx} (len={})",
+                leaves.len()
+            );
+        }
+
+        // Edge case: all-empty batch and single-leaf total batch.
+        let empty_refs: [&[([u8; 32], [u8; 32])]; 3] = [&[], &[], &[]];
+        let mut empty_out: [[u8; 32]; 3] = [[0xFF; 32]; 3];
+        Keccak256Smt::fold_leaves_batch(&empty_refs, cut_depth, &mut empty_out);
+        assert!(empty_out.iter().all(|r| *r == smt.empty_node(cut_depth)));
+
+        let single_refs: [&[([u8; 32], [u8; 32])]; 3] = [&[], &buckets_owned[1], &[]];
+        let mut single_out: [[u8; 32]; 3] = [[0xFF; 32]; 3];
+        Keccak256Smt::fold_leaves_batch(&single_refs, cut_depth, &mut single_out);
+        assert_eq!(single_out[0], smt.empty_node(cut_depth));
+        assert_eq!(
+            single_out[1],
+            fold_sorted_subtree(&smt, &buckets_owned[1], cut_depth)
+        );
+        assert_eq!(single_out[2], smt.empty_node(cut_depth));
     }
 }

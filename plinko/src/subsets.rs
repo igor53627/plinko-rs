@@ -28,16 +28,17 @@
 //! The key is client-secret: the server must not learn which blocks a hint
 //! contains.
 
-use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
-use aes::Aes128;
+use aes::cipher::generic_array::GenericArray;
 use sha2::{Digest, Sha256};
+
+use crate::aes_fast::FastAes128;
 
 /// Cutoff of a hint that has no valid subset. No block is below this cutoff.
 pub const INVALID_CUTOFF: u32 = 0;
 
 const SELECT_KEY_LABEL: &[u8] = b"plinko_select";
 const VALUES_PER_AES_BLOCK: usize = 4;
-const BATCH_AES_BLOCKS: usize = 8;
+const BATCH_AES_BLOCKS: usize = 32;
 
 /// Number of blocks in the subset of a regular hint: `c/2 + 1`.
 #[inline]
@@ -176,7 +177,7 @@ pub fn find_cutoff_ct(values: &[u32], select_count: usize) -> u32 {
 /// ```
 #[derive(Clone)]
 pub struct SubsetPrf {
-    cipher: Aes128,
+    cipher: FastAes128,
 }
 
 impl SubsetPrf {
@@ -186,8 +187,9 @@ impl SubsetPrf {
         hasher.update(master_seed);
         hasher.update(SELECT_KEY_LABEL);
         let hash = hasher.finalize();
+        let key: [u8; 16] = hash[0..16].try_into().expect("16-byte AES-128 key");
         Self {
-            cipher: Aes128::new(GenericArray::from_slice(&hash[0..16])),
+            cipher: FastAes128::new(&key),
         }
     }
 

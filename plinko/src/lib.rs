@@ -18,6 +18,7 @@
 //! - `tee`: `constant_time` and the constant-time PRP and iPRF variants
 //! - `gpu`: `gpu`, a hint throughput benchmark (CUDA with the `cuda` feature)
 
+mod aes_fast;
 pub mod binomial;
 mod checked_io;
 #[cfg(feature = "tee")]
@@ -35,6 +36,7 @@ pub mod protocol;
 pub mod schema40;
 pub mod subsets;
 pub mod subtree;
+mod xor_fast;
 
 #[cfg(any(kani, test))]
 #[path = "kani_proofs.rs"]

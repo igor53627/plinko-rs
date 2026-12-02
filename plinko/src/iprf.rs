@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use crate::aes_fast::FastAes128;
 use crate::binomial::PmnsNode;
 
 pub type PrfKey128 = [u8; 16];
@@ -254,7 +255,7 @@ fn sr_swap_prefix(level: usize, round: usize) -> [u8; 8] {
 }
 
 /// Number of round keys derived per `encrypt_blocks` call in [`SwapOrNotSr`].
-const SR_KEY_BATCH: usize = 16;
+const SR_KEY_BATCH: usize = 32;
 
 /// Derives round keys for rounds `first_round..first_round + out.len()` of stage
 /// `(level, n)` in one batched AES call.
@@ -262,7 +263,13 @@ const SR_KEY_BATCH: usize = 16;
 /// Matches [`sr_round_key`] for every round. `out.len()` must not exceed
 /// [`SR_KEY_BATCH`].
 #[inline]
-fn sr_round_keys_batch(cipher: &Aes128, level: usize, first_round: usize, n: u64, out: &mut [u64]) {
+fn sr_round_keys_batch(
+    cipher: &FastAes128,
+    level: usize,
+    first_round: usize,
+    n: u64,
+    out: &mut [u64],
+) {
     debug_assert!(out.len() <= SR_KEY_BATCH);
     if n == 2 {
         out.fill(1);
@@ -284,7 +291,14 @@ fn sr_round_keys_batch(cipher: &Aes128, level: usize, first_round: usize, n: u64
 
 /// Applies one branchless Swap-or-Not round to `val` (with `val < n` and `k_i < n`).
 #[inline]
-fn sr_round_step(cipher: &Aes128, level: usize, round: usize, n: u64, k_i: u64, val: u64) -> u64 {
+fn sr_round_step(
+    cipher: &FastAes128,
+    level: usize,
+    round: usize,
+    n: u64,
+    k_i: u64,
+    val: u64,
+) -> u64 {
     // val < n and k_i < n, so this is (k_i - val) mod n without division or overflow.
     let wrap: u64 = n & u64::from(k_i < val).wrapping_neg();
     let partner: u64 = k_i.wrapping_sub(val).wrapping_add(wrap);
@@ -310,7 +324,7 @@ fn forward_stage_lanes<const L: usize>(
     t: usize,
     vals: &mut [u64],
 ) {
-    let ciphers: [&Aes128; L] = std::array::from_fn(|l| &prps[ids[l]].cipher);
+    let ciphers: [&FastAes128; L] = std::array::from_fn(|l| &prps[ids[l]].cipher);
     let mut lane_vals: [u64; L] = std::array::from_fn(|l| vals[ids[l]]);
     let mut lane_keys: [[u64; SR_KEY_BATCH]; L] = [[0u64; SR_KEY_BATCH]; L];
     let mut partners: [u64; L] = [0u64; L];
@@ -361,7 +375,7 @@ fn forward_stage_lanes<const L: usize>(
 /// (statistical distance from uniform at most `n / 2^128`), and the stage of size 2
 /// has one round with the fixed key 1. See "Round Keys" in `docs/hint_generation.md`.
 pub struct SwapOrNotSr {
-    cipher: Aes128,
+    cipher: FastAes128,
     domain: u64,
     max_levels: usize,
     num_stages: usize,
@@ -428,7 +442,7 @@ impl SwapOrNotSr {
 
     pub fn with_security(key: PrfKey128, domain: u64, security_bits: u32) -> Self {
         assert!(domain > 0, "SwapOrNotSr domain must be positive");
-        let cipher = Aes128::new(&GenericArray::from(key));
+        let cipher = FastAes128::new(&key);
         let max_levels = if domain <= 1 {
             0
         } else {
@@ -616,23 +630,8 @@ impl SwapOrNotSr {
         partners: &mut [u64; 64],
         blocks: &mut [Block; 64],
     ) {
-        let chunk_len: usize = slice.len();
-        for (round, &k_i) in keys.iter().enumerate() {
-            let prefix: [u8; 8] = sr_swap_prefix(level, round);
-            for i in 0..chunk_len {
-                let v: u64 = slice[i];
-                let wrap: u64 = n & u64::from(k_i < v).wrapping_neg();
-                let partner: u64 = k_i.wrapping_sub(v).wrapping_add(wrap);
-                partners[i] = partner;
-                blocks[i][0..8].copy_from_slice(&prefix);
-                blocks[i][8..16].copy_from_slice(&v.max(partner).to_be_bytes());
-            }
-            self.cipher.encrypt_blocks(&mut blocks[..chunk_len]);
-            for i in 0..chunk_len {
-                let swap: u64 = u64::from(blocks[i][0] & 1).wrapping_neg();
-                slice[i] ^= swap & (slice[i] ^ partners[i]);
-            }
-        }
+        self.cipher
+            .swap_or_not_stage(level, n, keys, slice, partners, blocks);
     }
 
     /// Applies one Swap-or-Not stage to either all elements (when `level == 0`)
@@ -2080,15 +2079,17 @@ mod tests {
 
     #[test]
     fn test_sr_round_keys_batch_matches_scalar_sr_round_key() {
-        let cipher: Aes128 = Aes128::new(&GenericArray::from([0xA5u8; 16]));
+        let key: [u8; 16] = [0xA5u8; 16];
+        let fast_cipher: FastAes128 = FastAes128::new(&key);
+        let ref_cipher: Aes128 = Aes128::new(&GenericArray::from(key));
         for n in [2u64, 3, 100, u64::MAX] {
             for level in [0usize, 1, 5] {
                 for first_round in [0usize, 1, 15, 16, 17] {
                     for len in [1usize, 7, 15, SR_KEY_BATCH] {
                         let mut batch = vec![0u64; len];
-                        sr_round_keys_batch(&cipher, level, first_round, n, &mut batch);
+                        sr_round_keys_batch(&fast_cipher, level, first_round, n, &mut batch);
                         let scalar: Vec<u64> = (first_round..first_round + len)
-                            .map(|r| sr_round_key(&cipher, level, r, n))
+                            .map(|r| sr_round_key(&ref_cipher, level, r, n))
                             .collect();
                         assert_eq!(
                             batch, scalar,

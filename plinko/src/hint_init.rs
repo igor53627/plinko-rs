@@ -527,19 +527,7 @@ impl BlockScratch {
 
 #[inline]
 fn xor_bytes_in_place(dst: &mut [u8], src: &[u8]) {
-    debug_assert_eq!(dst.len(), src.len());
-    let full: usize = dst.len() / 8;
-    for (d, s) in dst[..full * 8]
-        .chunks_exact_mut(8)
-        .zip(src[..full * 8].chunks_exact(8))
-    {
-        let dv: u64 = u64::from_le_bytes(d.try_into().expect("8-byte chunk"));
-        let sv: u64 = u64::from_le_bytes(s.try_into().expect("8-byte chunk"));
-        d.copy_from_slice(&(dv ^ sv).to_le_bytes());
-    }
-    for (d, &s) in dst[full * 8..].iter_mut().zip(&src[full * 8..]) {
-        *d ^= s;
-    }
+    crate::xor_fast::xor_bytes_in_place(dst, src);
 }
 
 /// Computes the parities of `hints` from `database` (the streaming phase).

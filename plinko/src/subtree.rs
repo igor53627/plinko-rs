@@ -259,6 +259,28 @@ pub trait SmtHasher: Clone + Sync {
         fold_sorted_subtree(self, sorted_leaves, cut_depth)
     }
 
+    /// Folds multiple buckets' strictly sorted, duplicate-free `(smt_key, leaf_hash)`
+    /// slices at `cut_depth` into their 32-byte subtree roots, writing one root per
+    /// bucket into `out`.
+    ///
+    /// # Panics
+    /// Panics if `buckets.len() != out.len()`.
+    ///
+    /// Defaults to calling [`Self::fold_bucket_leaves`] per bucket. SIMD hashers
+    /// such as [`Keccak256Smt`] override this to pack leaves across buckets into
+    /// full vector lanes grouped by solo-suffix height.
+    fn fold_buckets_batch(
+        &self,
+        buckets: &[&[([u8; 32], [u8; 32])]],
+        cut_depth: usize,
+        out: &mut [[u8; 32]],
+    ) {
+        assert_eq!(buckets.len(), out.len());
+        for (leaves, dst) in buckets.iter().zip(out.iter_mut()) {
+            *dst = self.fold_bucket_leaves(leaves, cut_depth);
+        }
+    }
+
     /// Returns a 32-byte domain-separated fingerprint uniquely identifying this
     /// hasher implementation and all of its configuration options (leaf hash
     /// mode, derived-key prefix length, empty-node table, and bucket folding
@@ -405,6 +427,30 @@ impl Keccak256Smt {
         let hasher: Keccak256Smt = Self::new();
         keccak_x4::fold_keccak_bucket_leaves(&hasher, &tables.u64s, sorted_leaves, cut_depth)
     }
+
+    /// Folds multiple buckets' sorted `(smt_key, leaf_hash)` slices up to
+    /// `cut_depth` in one cross-bucket SIMD batch, grouping leaves by solo-suffix
+    /// height so vector lanes stay full across sparse or uneven buckets.
+    ///
+    /// Custom [`SmtHasher`] implementations that share the canonical Keccak-256
+    /// internal node rule can delegate [`SmtHasher::fold_buckets_batch`] directly
+    /// to this helper.
+    ///
+    /// # Input Contract
+    /// - `buckets.len() == out.len()`.
+    /// - Each bucket slice must be strictly increasing by `smt_key` with no duplicate keys.
+    /// - Every `smt_key` within a given bucket must share its first `cut_depth` bits
+    ///   (different buckets in the same batch may have different `cut_depth`-bit prefixes).
+    /// - `cut_depth` must be in `0..=256`.
+    pub fn fold_leaves_batch(
+        buckets: &[&[([u8; 32], [u8; 32])]],
+        cut_depth: usize,
+        out: &mut [[u8; 32]],
+    ) {
+        let tables: &KeccakEmptyTables = keccak_empty_tables();
+        let hasher: Keccak256Smt = Self::new();
+        keccak_x4::fold_keccak_buckets_batch(&hasher, &tables.u64s, buckets, cut_depth, out);
+    }
 }
 
 impl Default for Keccak256Smt {
@@ -454,6 +500,15 @@ impl SmtHasher for Keccak256Smt {
         cut_depth: usize,
     ) -> [u8; 32] {
         Self::fold_leaves(sorted_leaves, cut_depth)
+    }
+
+    fn fold_buckets_batch(
+        &self,
+        buckets: &[&[([u8; 32], [u8; 32])]],
+        cut_depth: usize,
+        out: &mut [[u8; 32]],
+    ) {
+        Self::fold_leaves_batch(buckets, cut_depth, out);
     }
 
     fn hasher_id(&self) -> [u8; 32] {
@@ -2052,6 +2107,35 @@ fn effective_worker_threads(requested: usize) -> usize {
     }
 }
 
+const FOLD_BATCH_BUCKETS: usize = 64;
+const FOLD_BATCH_MAX_LEAVES: usize = 4096;
+
+fn fold_bucket_chunk<H: SmtHasher>(
+    hasher: &H,
+    cut_depth: usize,
+    out_chunk: &mut [[u8; 32]],
+    leaves_chunk: &mut [Vec<([u8; 32], [u8; 32])>],
+) {
+    let mut pos: usize = 0;
+    while pos < out_chunk.len() {
+        let take: usize = (out_chunk.len() - pos).min(FOLD_BATCH_BUCKETS);
+        for leaves in &mut leaves_chunk[pos..pos + take] {
+            if !leaves.is_empty() {
+                leaves.sort_unstable_by_key(|(k, _)| *k);
+            }
+        }
+        let mut slices: [&[([u8; 32], [u8; 32])]; FOLD_BATCH_BUCKETS] = [&[]; FOLD_BATCH_BUCKETS];
+        for (dst, src) in slices[..take]
+            .iter_mut()
+            .zip(&leaves_chunk[pos..pos + take])
+        {
+            *dst = src.as_slice();
+        }
+        hasher.fold_buckets_batch(&slices[..take], cut_depth, &mut out_chunk[pos..pos + take]);
+        pos += take;
+    }
+}
+
 fn fold_all_buckets_parallel<H: SmtHasher>(
     hasher: &H,
     per_bucket_leaves: &mut [Vec<([u8; 32], [u8; 32])>],
@@ -2076,12 +2160,7 @@ fn fold_all_buckets_parallel<H: SmtHasher>(
                 let Some((out_chunk, leaves_chunk)) = item else {
                     break;
                 };
-                for (dst, leaves) in out_chunk.iter_mut().zip(leaves_chunk.iter_mut()) {
-                    if !leaves.is_empty() {
-                        leaves.sort_unstable_by_key(|(k, _)| *k);
-                    }
-                    *dst = hasher.fold_bucket_leaves(leaves, cut_depth);
-                }
+                fold_bucket_chunk(hasher, cut_depth, out_chunk, leaves_chunk);
             };
             std::thread::scope(|scope| {
                 // Spawn up to `workers - 1` helper threads fallibly; the caller
@@ -2099,12 +2178,7 @@ fn fold_all_buckets_parallel<H: SmtHasher>(
     #[cfg(target_arch = "wasm32")]
     let _ = threads;
 
-    for (dst, leaves) in roots.iter_mut().zip(per_bucket_leaves.iter_mut()) {
-        if !leaves.is_empty() {
-            leaves.sort_unstable_by_key(|(k, _)| *k);
-        }
-        *dst = hasher.fold_bucket_leaves(leaves, cut_depth);
-    }
+    fold_bucket_chunk(hasher, cut_depth, &mut roots, per_bucket_leaves);
     roots
 }
 
@@ -2317,12 +2391,12 @@ impl<H: SmtHasher> VerifiedSubtreeHintBuilder<H> {
     ) -> Result<Vec<[u8; 32]>, SubtreeError> {
         let record_size: usize = self.spec.record_size();
         let count: usize = aligned_data.len() / record_size;
+        let mut roots: Vec<[u8; 32]> = vec![[0u8; 32]; count];
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             let workers: usize = self.threads.min(count);
             if workers > 1 && count >= 16 {
-                let mut roots: Vec<[u8; 32]> = vec![[0u8; 32]; count];
                 let chunk_len: usize = count.div_ceil(workers);
                 let chunks: Vec<_> = roots
                     .chunks_mut(chunk_len)
@@ -2346,20 +2420,14 @@ impl<H: SmtHasher> VerifiedSubtreeHintBuilder<H> {
                     };
                     let hi: usize = lo + out_slice.len();
                     let slice_bytes: &[u8] = &aligned_data[lo * record_size..hi * record_size];
-                    let mut leaves_scratch: Vec<([u8; 32], [u8; 32])> = Vec::new();
-                    for (i, dst) in out_slice.iter_mut().enumerate() {
-                        let b_idx: usize = start_bucket + lo + i;
-                        let rec: &[u8] = &slice_bytes[i * record_size..(i + 1) * record_size];
-                        match this.verify_one_bucket_with_scratch(b_idx, rec, &mut leaves_scratch) {
-                            Ok(root) => *dst = root,
-                            Err(err) => {
-                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                return;
-                            }
+                    if let Err(err) =
+                        this.verify_bucket_slice(start_bucket + lo, slice_bytes, out_slice)
+                    {
+                        let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(err);
                         }
+                        return;
                     }
                 };
                 std::thread::scope(|scope| {
@@ -2375,17 +2443,58 @@ impl<H: SmtHasher> VerifiedSubtreeHintBuilder<H> {
             }
         }
 
-        let mut roots: Vec<[u8; 32]> = Vec::with_capacity(count);
-        let mut leaves_scratch: Vec<([u8; 32], [u8; 32])> = Vec::new();
-        for i in 0..count {
-            let rec: &[u8] = &aligned_data[i * record_size..(i + 1) * record_size];
-            roots.push(self.verify_one_bucket_with_scratch(
-                start_bucket + i,
-                rec,
-                &mut leaves_scratch,
-            )?);
-        }
+        self.verify_bucket_slice(start_bucket, aligned_data, &mut roots)?;
         Ok(roots)
+    }
+
+    fn verify_bucket_slice(
+        &self,
+        start_bucket: usize,
+        slice_bytes: &[u8],
+        out_roots: &mut [[u8; 32]],
+    ) -> Result<(), SubtreeError> {
+        let record_size: usize = self.spec.record_size();
+        let cut_depth: usize = usize::from(self.spec.cut_depth);
+        let count: usize = out_roots.len();
+        let mut flat_leaves: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        let mut ranges: [(usize, usize); FOLD_BATCH_BUCKETS] = [(0, 0); FOLD_BATCH_BUCKETS];
+        let mut pos: usize = 0;
+
+        while pos < count {
+            let max_take: usize = (count - pos).min(FOLD_BATCH_BUCKETS);
+            flat_leaves.clear();
+            let mut take: usize = 0;
+            for (j, range) in ranges.iter_mut().enumerate().take(max_take) {
+                let idx: usize = pos + j;
+                let rec: &[u8] = &slice_bytes[idx * record_size..(idx + 1) * record_size];
+                let slot_count: usize = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+                let ov_count: usize = self
+                    .overflow_by_bucket
+                    .get(&(start_bucket + idx))
+                    .map_or(0, Vec::len);
+                let est_leaves: usize = slot_count.saturating_add(ov_count);
+                if take > 0 && flat_leaves.len().saturating_add(est_leaves) > FOLD_BATCH_MAX_LEAVES
+                {
+                    break;
+                }
+                let start: usize = flat_leaves.len();
+                self.parse_bucket_leaves(start_bucket + idx, rec, &mut flat_leaves)?;
+                *range = (start, flat_leaves.len());
+                take += 1;
+            }
+            let mut slices: [&[([u8; 32], [u8; 32])]; FOLD_BATCH_BUCKETS] =
+                [&[]; FOLD_BATCH_BUCKETS];
+            for (dst, &(s, e)) in slices[..take].iter_mut().zip(&ranges[..take]) {
+                *dst = &flat_leaves[s..e];
+            }
+            self.hasher.fold_buckets_batch(
+                &slices[..take],
+                cut_depth,
+                &mut out_roots[pos..pos + take],
+            );
+            pos += take;
+        }
+        Ok(())
     }
 
     fn verify_one_bucket(
@@ -2393,16 +2502,19 @@ impl<H: SmtHasher> VerifiedSubtreeHintBuilder<H> {
         bucket_idx: usize,
         record: &[u8],
     ) -> Result<[u8; 32], SubtreeError> {
-        let mut leaves_scratch: Vec<([u8; 32], [u8; 32])> = Vec::new();
-        self.verify_one_bucket_with_scratch(bucket_idx, record, &mut leaves_scratch)
+        let mut leaves: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        self.parse_bucket_leaves(bucket_idx, record, &mut leaves)?;
+        Ok(self
+            .hasher
+            .fold_bucket_leaves(&leaves, usize::from(self.spec.cut_depth)))
     }
 
-    fn verify_one_bucket_with_scratch(
+    fn parse_bucket_leaves(
         &self,
         bucket_idx: usize,
         record: &[u8],
-        leaves: &mut Vec<([u8; 32], [u8; 32])>,
-    ) -> Result<[u8; 32], SubtreeError> {
+        out: &mut Vec<([u8; 32], [u8; 32])>,
+    ) -> Result<(), SubtreeError> {
         if bucket_idx >= self.spec.num_buckets() {
             return Err(SubtreeError::BucketOutOfRange {
                 bucket_idx,
@@ -2440,11 +2552,11 @@ impl<H: SmtHasher> VerifiedSubtreeHintBuilder<H> {
             .map_or(&[], Vec::as_slice);
         let total: usize = count + ov_keys.len();
         if total == 0 {
-            return Ok(self.hasher.empty_node(usize::from(self.spec.cut_depth)));
+            return Ok(());
         }
 
-        leaves.clear();
-        leaves.reserve(total);
+        let start: usize = out.len();
+        out.reserve(total);
 
         for slot_idx in 0..count {
             let off: usize = BUCKET_HEADER_BYTES + slot_idx * slot_size;
@@ -2472,7 +2584,7 @@ impl<H: SmtHasher> VerifiedSubtreeHintBuilder<H> {
                     reason: "slot SMT key prefix does not match bucket_idx",
                 });
             }
-            leaves.push((smt_key, self.hasher.hash_leaf(&smt_key, value)));
+            out.push((smt_key, self.hasher.hash_leaf(&smt_key, value)));
         }
 
         for k in ov_keys {
@@ -2486,17 +2598,16 @@ impl<H: SmtHasher> VerifiedSubtreeHintBuilder<H> {
                 bucket_idx,
                 reason: "overflow key missing from overflow map",
             })?;
-            leaves.push((*k, self.hasher.hash_leaf(k, v)));
+            out.push((*k, self.hasher.hash_leaf(k, v)));
         }
 
-        leaves.sort_unstable_by_key(|(k, _)| *k);
-        if let Some(dup) = leaves.windows(2).find(|w| w[0].0 == w[1].0) {
+        let bucket_leaves = &mut out[start..];
+        bucket_leaves.sort_unstable_by_key(|(k, _)| *k);
+        if let Some(dup) = bucket_leaves.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(SubtreeError::DuplicateKey(dup[0].0));
         }
 
-        Ok(self
-            .hasher
-            .fold_bucket_leaves(leaves, usize::from(self.spec.cut_depth)))
+        Ok(())
     }
 
     /// Completes `HintInit`, folds the verified subtree roots into [`TopCap`],

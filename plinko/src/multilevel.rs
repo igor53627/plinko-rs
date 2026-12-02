@@ -19,10 +19,10 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
-use aes::{Aes128, Block};
+use aes::Block;
 use rand::Rng;
 
+use crate::aes_fast::FastAes128;
 use crate::checked_io::{u32_at, u64_at, HashingReader, HashingWriter, TrailerError};
 use crate::iprf::{Iprf, IprfTable, PrfKey128, SrForwardKeys};
 
@@ -55,7 +55,7 @@ fn next_session_id() -> u64 {
 const NO_SLOT: u32 = u32::MAX;
 
 /// AES batch size (number of 128-bit blocks encrypted together per `encrypt_blocks` call).
-const AES_BATCH_BLOCKS: usize = 8;
+const AES_BATCH_BLOCKS: usize = 32;
 
 /// Maximum per-level parity buffer size (in bytes) for which `FlatAes` `HintInit`
 /// uses thread-local non-atomic accumulators to avoid cache-line contention.
@@ -618,9 +618,9 @@ struct LevelState {
     spec: LevelSpec,
     record_size: usize,
     /// AES cipher deriving per-block keys `K_{level, block}`.
-    block_key_cipher: Aes128,
+    block_key_cipher: FastAes128,
     /// AES cipher deriving color bits when `backend == LevelBackend::Iprf`.
-    color_cipher: Aes128,
+    color_cipher: FastAes128,
     /// Primary slot metadata (length `spec.num_primary`).
     slots: Vec<PrimarySlot>,
     /// Flat primary parities (length `spec.num_primary * record_size`).
@@ -644,9 +644,9 @@ struct LevelState {
 
 impl LevelState {
     fn new_zeroed(spec: LevelSpec, record_size: usize, seed: &[u8; 32], level_idx: usize) -> Self {
-        let block_key_cipher: Aes128 = derive_level_cipher(seed, b"ml-block-key", level_idx);
-        let color_cipher: Aes128 = derive_level_cipher(seed, b"ml-color-bit", level_idx);
-        let selector_cipher: Aes128 = derive_level_cipher(seed, b"ml-init-sel", level_idx);
+        let block_key_cipher: FastAes128 = derive_level_cipher(seed, b"ml-block-key", level_idx);
+        let color_cipher: FastAes128 = derive_level_cipher(seed, b"ml-color-bit", level_idx);
+        let selector_cipher: FastAes128 = derive_level_cipher(seed, b"ml-init-sel", level_idx);
 
         let mut slots: Vec<PrimarySlot> = Vec::with_capacity(spec.num_primary);
         let mut hint_id_to_slot: Vec<u32> = vec![NO_SLOT; spec.total_hints()];
@@ -716,7 +716,7 @@ impl LevelState {
                 (color, offset)
             }
             LevelBackend::FlatAes => {
-                let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
+                let cipher: FastAes128 = FastAes128::new(&key);
                 flat_aes_forward(&cipher, self.spec.block_size, hint_id)
             }
         }
@@ -741,7 +741,7 @@ impl LevelState {
                 }
             }
             LevelBackend::FlatAes => {
-                let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
+                let cipher: FastAes128 = FastAes128::new(&key);
                 flat_aes_inverse(
                     &cipher,
                     self.spec.block_size,
@@ -1036,8 +1036,8 @@ struct LevelAccumulator {
     spec: LevelSpec,
     record_size: usize,
     words: usize,
-    block_key_cipher: Aes128,
-    color_cipher: Aes128,
+    block_key_cipher: FastAes128,
+    color_cipher: FastAes128,
     selectors: Vec<u8>,
     workers: usize,
     accum: LevelParityAccum,
@@ -1052,9 +1052,9 @@ impl LevelAccumulator {
         threads: usize,
         remaining_local_budget: &mut usize,
     ) -> Self {
-        let block_key_cipher: Aes128 = derive_level_cipher(seed, b"ml-block-key", level_idx);
-        let color_cipher: Aes128 = derive_level_cipher(seed, b"ml-color-bit", level_idx);
-        let selector_cipher: Aes128 = derive_level_cipher(seed, b"ml-init-sel", level_idx);
+        let block_key_cipher: FastAes128 = derive_level_cipher(seed, b"ml-block-key", level_idx);
+        let color_cipher: FastAes128 = derive_level_cipher(seed, b"ml-color-bit", level_idx);
+        let selector_cipher: FastAes128 = derive_level_cipher(seed, b"ml-init-sel", level_idx);
         let selectors: Vec<u8> = (0..spec.num_primary)
             .map(|j| initial_selector(&selector_cipher, j))
             .collect();
@@ -1071,9 +1071,19 @@ impl LevelAccumulator {
 
         let accum: LevelParityAccum = match spec.backend {
             LevelBackend::FlatAes => {
+                // Target L2-resident hint parity working set (~256 KiB).
+                // When the level's parities exceed this size, `Sharded` tiles the
+                // hint range into L2-sized stripes even on 1 thread so each parity
+                // buffer is streamed through DRAM once per chunk instead of once
+                // per block.
+                const L2_TILE_THRESHOLD_BYTES: usize = 256 * 1024;
                 let block_workers: usize = effective_threads(threads, spec.num_blocks);
                 if block_workers == 1 {
-                    LevelParityAccum::Local(vec![new_local_buf()])
+                    if level_bytes > L2_TILE_THRESHOLD_BYTES && spec.num_blocks > 1 {
+                        LevelParityAccum::Sharded(new_local_buf())
+                    } else {
+                        LevelParityAccum::Local(vec![new_local_buf()])
+                    }
                 } else if level_bytes <= LOCAL_ACCUM_THRESHOLD_BYTES
                     && spec.num_blocks > spec.total_hints()
                 {
@@ -1161,8 +1171,8 @@ impl LevelAccumulator {
         let spec: LevelSpec = self.spec;
         let r: usize = self.record_size;
         let words: usize = self.words;
-        let block_key_cipher: &Aes128 = &self.block_key_cipher;
-        let color_cipher: &Aes128 = &self.color_cipher;
+        let block_key_cipher: &FastAes128 = &self.block_key_cipher;
+        let color_cipher: &FastAes128 = &self.color_cipher;
         let selectors: &[u8] = &self.selectors;
 
         match &mut self.accum {
@@ -1181,7 +1191,7 @@ impl LevelAccumulator {
                         let base_entry: usize = block * spec.block_size;
                         match spec.backend {
                             LevelBackend::FlatAes => {
-                                let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
+                                let cipher: FastAes128 = FastAes128::new(&key);
                                 flat_aes_scan_all(
                                     &cipher,
                                     spec.block_size,
@@ -1315,7 +1325,7 @@ impl LevelAccumulator {
                 while batch_block_start < block_end {
                     let batch_count: usize =
                         SHARD_CIPHER_BATCH_BLOCKS.min(block_end - batch_block_start);
-                    let block_ciphers: Vec<Aes128> = derive_block_ciphers_range(
+                    let block_ciphers: Vec<FastAes128> = derive_block_ciphers_range(
                         block_key_cipher,
                         batch_block_start,
                         batch_count,
@@ -1323,14 +1333,26 @@ impl LevelAccumulator {
                     );
 
                     run_scoped_workers_mut(&mut shards, |shard| {
-                        for (local_b, cipher) in block_ciphers.iter().enumerate() {
-                            let base_entry: usize = (batch_block_start + local_b) * spec.block_size;
-                            if shard.reg_start < shard.reg_end {
+                        // Tile each worker's hint range into L2-resident stripes (~256 KiB,
+                        // aligned to 8-hint AES-block boundaries) so parity buffers stay hot
+                        // in L2 cache across all blocks in the batch.
+                        const L2_STRIPE_BYTES: usize = 256 * 1024;
+                        let parity_bytes: usize = (words * 8).max(8);
+                        let reg_tile: usize = ((L2_STRIPE_BYTES / parity_bytes).max(8) + 7) & !7;
+                        let bak_tile: usize =
+                            ((L2_STRIPE_BYTES / (parity_bytes * 2)).max(8) + 7) & !7;
+
+                        let mut r_lo: usize = shard.reg_start;
+                        while r_lo < shard.reg_end {
+                            let r_hi: usize = (r_lo + reg_tile).min(shard.reg_end);
+                            for (local_b, cipher) in block_ciphers.iter().enumerate() {
+                                let base_entry: usize =
+                                    (batch_block_start + local_b) * spec.block_size;
                                 flat_aes_scan_range(
                                     cipher,
                                     spec.block_size,
-                                    shard.reg_start,
-                                    shard.reg_end,
+                                    r_lo,
+                                    r_hi,
                                     |h, color, off| {
                                         let j: usize = h as usize;
                                         if color != selectors[j] {
@@ -1349,9 +1371,17 @@ impl LevelAccumulator {
                                     },
                                 );
                             }
-                            if shard.bak_start < shard.bak_end {
-                                let h_lo: usize = spec.num_primary + shard.bak_start;
-                                let h_hi: usize = spec.num_primary + shard.bak_end;
+                            r_lo = r_hi;
+                        }
+
+                        let mut b_lo: usize = shard.bak_start;
+                        while b_lo < shard.bak_end {
+                            let b_hi: usize = (b_lo + bak_tile).min(shard.bak_end);
+                            let h_lo: usize = spec.num_primary + b_lo;
+                            let h_hi: usize = spec.num_primary + b_hi;
+                            for (local_b, cipher) in block_ciphers.iter().enumerate() {
+                                let base_entry: usize =
+                                    (batch_block_start + local_b) * spec.block_size;
                                 flat_aes_scan_range(
                                     cipher,
                                     spec.block_size,
@@ -1363,11 +1393,14 @@ impl LevelAccumulator {
                                             return;
                                         }
                                         let local_idx: usize = idx - entry_start;
-                                        let local_b: usize = (h as usize) - h_lo;
+                                        let local_b_idx: usize =
+                                            (h as usize) - spec.num_primary - shard.bak_start;
                                         let dst: &mut [u64] = if color == 0 {
-                                            &mut shard.b0[local_b * words..(local_b + 1) * words]
+                                            &mut shard.b0
+                                                [local_b_idx * words..(local_b_idx + 1) * words]
                                         } else {
-                                            &mut shard.b1[local_b * words..(local_b + 1) * words]
+                                            &mut shard.b1
+                                                [local_b_idx * words..(local_b_idx + 1) * words]
                                         };
                                         xor_record_bytes_into_words(
                                             dst,
@@ -1376,6 +1409,7 @@ impl LevelAccumulator {
                                     },
                                 );
                             }
+                            b_lo = b_hi;
                         }
                     });
 
@@ -1428,7 +1462,7 @@ impl LevelAccumulator {
                                 );
                             }
                             LevelBackend::FlatAes => {
-                                let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
+                                let cipher: FastAes128 = FastAes128::new(&key);
                                 flat_aes_scan_all(
                                     &cipher,
                                     spec.block_size,
@@ -3433,8 +3467,8 @@ impl MultiLevelClient {
             type UpdateHits = (usize, Vec<(u32, u8)>);
             let chunk_size: usize = updates.len().div_ceil(workers);
             let spec: LevelSpec = level.spec;
-            let block_key_cipher: &Aes128 = &level.block_key_cipher;
-            let color_cipher: &Aes128 = &level.color_cipher;
+            let block_key_cipher: &FastAes128 = &level.block_key_cipher;
+            let color_cipher: &FastAes128 = &level.color_cipher;
 
             let compute_chunk = |base: usize, chunk: &[(usize, Vec<u8>)]| -> Vec<UpdateHits> {
                 let mut results: Vec<UpdateHits> = Vec::with_capacity(chunk.len());
@@ -3453,7 +3487,7 @@ impl MultiLevelClient {
                             }
                         }
                         LevelBackend::FlatAes => {
-                            let cipher: Aes128 = Aes128::new(&GenericArray::from(key));
+                            let cipher: FastAes128 = FastAes128::new(&key);
                             flat_aes_inverse(
                                 &cipher,
                                 spec.block_size,
@@ -3611,17 +3645,17 @@ impl MultiLevelServer {
     }
 }
 
-fn derive_level_cipher(seed: &[u8; 32], domain_sep: &[u8], level_idx: usize) -> Aes128 {
+fn derive_level_cipher(seed: &[u8; 32], domain_sep: &[u8], level_idx: usize) -> FastAes128 {
     let mut hasher = blake3::Hasher::new_keyed(seed);
     hasher.update(domain_sep);
     hasher.update(&(level_idx as u64).to_le_bytes());
     let digest = hasher.finalize();
     let key: [u8; 16] = digest.as_bytes()[..16].try_into().unwrap();
-    Aes128::new(&GenericArray::from(key))
+    FastAes128::new(&key)
 }
 
 #[inline]
-fn derive_block_key_with(cipher: &Aes128, block: usize) -> PrfKey128 {
+fn derive_block_key_with(cipher: &FastAes128, block: usize) -> PrfKey128 {
     let mut blk: Block = Block::default();
     blk[0..8].copy_from_slice(&(block as u64).to_le_bytes());
     cipher.encrypt_block(&mut blk);
@@ -3629,7 +3663,7 @@ fn derive_block_key_with(cipher: &Aes128, block: usize) -> PrfKey128 {
 }
 
 #[inline]
-fn iprf_color_bit_with(cipher: &Aes128, block: usize, hint_id: u32) -> u8 {
+fn iprf_color_bit_with(cipher: &FastAes128, block: usize, hint_id: u32) -> u8 {
     let mut blk: Block = Block::default();
     blk[0..8].copy_from_slice(&(block as u64).to_le_bytes());
     blk[8..16].copy_from_slice(&((hint_id >> 7) as u64).to_le_bytes());
@@ -3639,7 +3673,7 @@ fn iprf_color_bit_with(cipher: &Aes128, block: usize, hint_id: u32) -> u8 {
 }
 
 #[inline]
-fn initial_selector(cipher: &Aes128, hint_idx: usize) -> u8 {
+fn initial_selector(cipher: &FastAes128, hint_idx: usize) -> u8 {
     let mut blk: Block = Block::default();
     blk[0..8].copy_from_slice(&((hint_idx >> 7) as u64).to_le_bytes());
     cipher.encrypt_block(&mut blk);
@@ -3649,7 +3683,7 @@ fn initial_selector(cipher: &Aes128, hint_idx: usize) -> u8 {
 
 /// Evaluates one `(color, offset)` pair for `FlatAes` in a single AES-128 block encryption.
 #[inline]
-fn flat_aes_forward(cipher: &Aes128, block_size: usize, hint_id: u32) -> (u8, u32) {
+fn flat_aes_forward(cipher: &FastAes128, block_size: usize, hint_id: u32) -> (u8, u32) {
     let mask: u32 = (block_size - 1) as u32;
     if block_size <= 32768 {
         let blk_idx: u64 = (hint_id >> 3) as u64;
@@ -3679,7 +3713,7 @@ fn flat_aes_forward(cipher: &Aes128, block_size: usize, hint_id: u32) -> (u8, u3
 /// Scans all `0..total_hints` via batched AES-128-CTR and emits every `(hint_id, color)` whose
 /// offset equals `target_offset`.
 fn flat_aes_inverse(
-    cipher: &Aes128,
+    cipher: &FastAes128,
     block_size: usize,
     total_hints: usize,
     target_offset: u32,
@@ -3777,7 +3811,7 @@ impl IprfBlockScratch {
     fn for_each_active_offset(
         &mut self,
         iprf: &Iprf,
-        color_cipher: &Aes128,
+        color_cipher: &FastAes128,
         selectors: &[u8],
         spec: LevelSpec,
         block: usize,
@@ -3854,7 +3888,7 @@ impl IprfBlockScratch {
     fn accumulate_local(
         &mut self,
         iprf: &Iprf,
-        color_cipher: &Aes128,
+        color_cipher: &FastAes128,
         selectors: &[u8],
         spec: LevelSpec,
         block: usize,
@@ -3928,7 +3962,7 @@ impl IprfBlockScratch {
     fn accumulate_atomic(
         &mut self,
         iprf: &Iprf,
-        color_cipher: &Aes128,
+        color_cipher: &FastAes128,
         selectors: &[u8],
         spec: LevelSpec,
         block: usize,
@@ -4002,11 +4036,11 @@ impl IprfBlockScratch {
 /// batching block-key encryption and parallelizing key expansion when `count`
 /// is large.
 fn derive_block_ciphers_range(
-    block_key_cipher: &Aes128,
+    block_key_cipher: &FastAes128,
     block_start: usize,
     count: usize,
     workers: usize,
-) -> Vec<Aes128> {
+) -> Vec<FastAes128> {
     if count == 0 {
         return Vec::new();
     }
@@ -4027,11 +4061,17 @@ fn derive_block_ciphers_range(
         1
     };
     if expand_workers == 1 {
-        return keys.iter().map(Aes128::new).collect();
+        return keys
+            .iter()
+            .map(|k| {
+                let raw: [u8; 16] = (*k).into();
+                FastAes128::new(&raw)
+            })
+            .collect();
     }
 
     let chunk_len: usize = count.div_ceil(expand_workers);
-    let mut out_chunks: Vec<(usize, Vec<Aes128>)> = (0..expand_workers)
+    let mut out_chunks: Vec<(usize, Vec<FastAes128>)> = (0..expand_workers)
         .filter_map(|t| {
             let lo: usize = t * chunk_len;
             if lo >= count {
@@ -4046,10 +4086,11 @@ fn derive_block_ciphers_range(
         let hi: usize = (*lo + chunk_len).min(keys_ref.len());
         vec.reserve(hi - *lo);
         for k in &keys_ref[*lo..hi] {
-            vec.push(Aes128::new(k));
+            let raw: [u8; 16] = (*k).into();
+            vec.push(FastAes128::new(&raw));
         }
     });
-    let mut ciphers: Vec<Aes128> = Vec::with_capacity(count);
+    let mut ciphers: Vec<FastAes128> = Vec::with_capacity(count);
     for (_, mut chunk) in out_chunks {
         ciphers.append(&mut chunk);
     }
@@ -4059,7 +4100,7 @@ fn derive_block_ciphers_range(
 
 /// Scans `hint_start..hint_end` via batched AES-128-CTR and invokes `f(hint_id, color, offset)`.
 fn flat_aes_scan_range(
-    cipher: &Aes128,
+    cipher: &FastAes128,
     block_size: usize,
     hint_start: usize,
     hint_end: usize,
@@ -4135,7 +4176,7 @@ fn flat_aes_scan_range(
 
 /// Scans all `0..total_hints` via batched AES-128-CTR and invokes `f(hint_id, color, offset)`.
 fn flat_aes_scan_all(
-    cipher: &Aes128,
+    cipher: &FastAes128,
     block_size: usize,
     total_hints: usize,
     f: impl FnMut(u32, u8, u32),
@@ -4207,9 +4248,7 @@ fn sample_distinct_from<R: Rng + ?Sized>(pool: &[u32], k: usize, rng: &mut R) ->
 
 #[inline]
 fn xor_bytes(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d ^= s;
-    }
+    crate::xor_fast::xor_bytes_in_place(dst, src);
 }
 
 #[inline]
@@ -4221,16 +4260,7 @@ fn xor_words(dst: &mut [u64], src: &[u64]) {
 
 #[inline]
 fn xor_record_bytes_into_words(dst: &mut [u64], rec: &[u8]) {
-    let full: usize = rec.len() / 8;
-    for (d, c) in dst[..full].iter_mut().zip(rec[..full * 8].chunks_exact(8)) {
-        *d ^= u64::from_le_bytes(c.try_into().expect("8-byte chunk"));
-    }
-    let rem: usize = rec.len() % 8;
-    if rem > 0 {
-        let mut tail: [u8; 8] = [0u8; 8];
-        tail[..rem].copy_from_slice(&rec[full * 8..]);
-        dst[full] ^= u64::from_le_bytes(tail);
-    }
+    crate::xor_fast::xor_bytes_into_words(dst, rec);
 }
 
 #[inline]
@@ -4439,8 +4469,8 @@ mod tests {
                     )),
                     LevelBackend::FlatAes => None,
                 };
-                let flat_cipher: Option<Aes128> = match level.spec.backend {
-                    LevelBackend::FlatAes => Some(Aes128::new(&GenericArray::from(key))),
+                let flat_cipher: Option<FastAes128> = match level.spec.backend {
+                    LevelBackend::FlatAes => Some(FastAes128::new(&key)),
                     LevelBackend::Iprf => None,
                 };
 
@@ -5592,13 +5622,21 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn run_scoped_workers_mut_executes_states_concurrently() {
-        let barrier = std::sync::Barrier::new(2);
-        let mut states: [usize; 2] = [0, 0];
-        run_scoped_workers_mut(&mut states, |slot| {
-            barrier.wait();
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx0, rx0) = mpsc::channel::<()>();
+        let (tx1, rx1) = mpsc::channel::<()>();
+        let mut states: [(usize, mpsc::Sender<()>, mpsc::Receiver<()>); 2] =
+            [(0, tx0, rx1), (0, tx1, rx0)];
+        run_scoped_workers_mut(&mut states, |(slot, tx, rx)| {
+            tx.send(()).expect("peer channel open");
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("worker callbacks must run concurrently");
             *slot = 1;
         });
-        assert_eq!(states, [1, 1]);
+        assert_eq!(states[0].0, 1);
+        assert_eq!(states[1].0, 1);
     }
 
     #[test]
