@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use crate::aes_fast::FastAes128;
 use crate::binomial::PmnsNode;
 
 pub type PrfKey128 = [u8; 16];
@@ -254,7 +255,7 @@ fn sr_swap_prefix(level: usize, round: usize) -> [u8; 8] {
 }
 
 /// Number of round keys derived per `encrypt_blocks` call in [`SwapOrNotSr`].
-const SR_KEY_BATCH: usize = 16;
+const SR_KEY_BATCH: usize = 32;
 
 /// Derives round keys for rounds `first_round..first_round + out.len()` of stage
 /// `(level, n)` in one batched AES call.
@@ -262,7 +263,13 @@ const SR_KEY_BATCH: usize = 16;
 /// Matches [`sr_round_key`] for every round. `out.len()` must not exceed
 /// [`SR_KEY_BATCH`].
 #[inline]
-fn sr_round_keys_batch(cipher: &Aes128, level: usize, first_round: usize, n: u64, out: &mut [u64]) {
+fn sr_round_keys_batch(
+    cipher: &FastAes128,
+    level: usize,
+    first_round: usize,
+    n: u64,
+    out: &mut [u64],
+) {
     debug_assert!(out.len() <= SR_KEY_BATCH);
     if n == 2 {
         out.fill(1);
@@ -284,7 +291,14 @@ fn sr_round_keys_batch(cipher: &Aes128, level: usize, first_round: usize, n: u64
 
 /// Applies one branchless Swap-or-Not round to `val` (with `val < n` and `k_i < n`).
 #[inline]
-fn sr_round_step(cipher: &Aes128, level: usize, round: usize, n: u64, k_i: u64, val: u64) -> u64 {
+fn sr_round_step(
+    cipher: &FastAes128,
+    level: usize,
+    round: usize,
+    n: u64,
+    k_i: u64,
+    val: u64,
+) -> u64 {
     // val < n and k_i < n, so this is (k_i - val) mod n without division or overflow.
     let wrap: u64 = n & u64::from(k_i < val).wrapping_neg();
     let partner: u64 = k_i.wrapping_sub(val).wrapping_add(wrap);
@@ -310,7 +324,7 @@ fn forward_stage_lanes<const L: usize>(
     t: usize,
     vals: &mut [u64],
 ) {
-    let ciphers: [&Aes128; L] = std::array::from_fn(|l| &prps[ids[l]].cipher);
+    let ciphers: [&FastAes128; L] = std::array::from_fn(|l| &prps[ids[l]].cipher);
     let mut lane_vals: [u64; L] = std::array::from_fn(|l| vals[ids[l]]);
     let mut lane_keys: [[u64; SR_KEY_BATCH]; L] = [[0u64; SR_KEY_BATCH]; L];
     let mut partners: [u64; L] = [0u64; L];
@@ -361,11 +375,64 @@ fn forward_stage_lanes<const L: usize>(
 /// (statistical distance from uniform at most `n / 2^128`), and the stage of size 2
 /// has one round with the fixed key 1. See "Round Keys" in `docs/hint_generation.md`.
 pub struct SwapOrNotSr {
-    cipher: Aes128,
+    cipher: FastAes128,
     domain: u64,
     max_levels: usize,
     num_stages: usize,
     security_bits: u32,
+}
+
+/// Reusable per-block Swap-or-Not round-key cache and active-index buffer.
+///
+/// Precomputing the ~30–60 KiB of round keys once per block lets callers
+/// evaluate bounded hint batches (e.g. 4096 hints) without recomputing round
+/// keys or allocating scratch buffers on every batch.
+pub(crate) struct SrForwardKeys {
+    keys: Vec<u64>,
+    levels: [(usize, usize, u64); 64],
+    num_levels: usize,
+    active: Vec<usize>,
+}
+
+impl SrForwardKeys {
+    pub(crate) fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            levels: [(0, 0, 0); 64],
+            num_levels: 0,
+            active: Vec::new(),
+        }
+    }
+
+    /// Precomputes every stage's round keys for `prp`, reusing internal storage.
+    pub(crate) fn prepare(&mut self, prp: &SwapOrNotSr) {
+        self.keys.clear();
+        self.num_levels = 0;
+        let mut n: u64 = prp.domain;
+        for level in 0..prp.max_levels {
+            if n <= 1 {
+                break;
+            }
+            let t: usize = sr_t_rounds_with_params(n, prp.num_stages, prp.security_bits);
+            let start: usize = self.keys.len();
+            self.keys.resize(start + t, 0);
+            let mut k_start: usize = 0;
+            while k_start < t {
+                let len: usize = (t - k_start).min(SR_KEY_BATCH);
+                sr_round_keys_batch(
+                    &prp.cipher,
+                    level,
+                    k_start,
+                    n,
+                    &mut self.keys[start + k_start..start + k_start + len],
+                );
+                k_start += len;
+            }
+            self.levels[self.num_levels] = (start, start + t, n);
+            self.num_levels += 1;
+            n /= 2;
+        }
+    }
 }
 
 impl SwapOrNotSr {
@@ -375,7 +442,7 @@ impl SwapOrNotSr {
 
     pub fn with_security(key: PrfKey128, domain: u64, security_bits: u32) -> Self {
         assert!(domain > 0, "SwapOrNotSr domain must be positive");
-        let cipher = Aes128::new(&GenericArray::from(key));
+        let cipher = FastAes128::new(&key);
         let max_levels = if domain <= 1 {
             0
         } else {
@@ -522,6 +589,211 @@ impl SwapOrNotSr {
             n = half;
         }
         vals
+    }
+
+    /// Evaluates [`SwapOrNotSr::forward`] for every input in `xs`.
+    ///
+    /// Element `i` of the result equals `self.forward(xs[i])`. Round keys are
+    /// derived once per recursion level instead of once per input, and swap
+    /// decisions are encrypted in cache-resident 64-element batches so AES
+    /// pipelines stay saturated.
+    ///
+    /// # Panics
+    /// Panics if any `x` in `xs` is not below `self.domain`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use plinko::iprf::SwapOrNotSr;
+    ///
+    /// let prp: SwapOrNotSr = SwapOrNotSr::with_security([3u8; 16], 1000, 16);
+    /// let xs: [u64; 5] = [0, 17, 499, 500, 999];
+    /// let batch: Vec<u64> = prp.forward_batch(&xs);
+    /// let scalar: Vec<u64> = xs.iter().map(|&x| prp.forward(x)).collect();
+    /// assert_eq!(batch, scalar);
+    /// ```
+    pub fn forward_batch(&self, xs: &[u64]) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::with_capacity(xs.len());
+        self.forward_batch_into(xs, &mut out);
+        out
+    }
+
+    /// Applies one Swap-or-Not stage (`level`, stage size `n`, precomputed `keys`)
+    /// in-place to up to 64 elements in `slice`.
+    #[inline]
+    fn apply_level_chunk(
+        &self,
+        level: usize,
+        n: u64,
+        keys: &[u64],
+        slice: &mut [u64],
+        partners: &mut [u64; 64],
+        blocks: &mut [Block; 64],
+    ) {
+        self.cipher
+            .swap_or_not_stage(level, n, keys, slice, partners, blocks);
+    }
+
+    /// Applies one Swap-or-Not stage to either all elements (when `level == 0`)
+    /// or the indexed `active` elements (`level > 0`), updating `active` to the
+    /// elements landing in the lower half `0..n/2`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_level_batch(
+        &self,
+        level: usize,
+        n: u64,
+        keys: &[u64],
+        out: &mut [u64],
+        active: &mut Vec<usize>,
+        partners: &mut [u64; 64],
+        blocks: &mut [Block; 64],
+        vals_buf: &mut [u64; 64],
+    ) {
+        const CHUNK: usize = 64;
+        let half: u64 = n / 2;
+        if level == 0 {
+            let mut offset: usize = 0;
+            while offset < out.len() {
+                let chunk_len: usize = CHUNK.min(out.len() - offset);
+                self.apply_level_chunk(
+                    level,
+                    n,
+                    keys,
+                    &mut out[offset..offset + chunk_len],
+                    partners,
+                    blocks,
+                );
+                offset += chunk_len;
+            }
+            active.clear();
+            active.reserve(out.len() / 2 + 16);
+            for (idx, &v) in out.iter().enumerate() {
+                if v < half {
+                    active.push(idx);
+                }
+            }
+        } else {
+            let mut offset: usize = 0;
+            while offset < active.len() {
+                let chunk_len: usize = CHUNK.min(active.len() - offset);
+                let id_chunk: &[usize] = &active[offset..offset + chunk_len];
+                for i in 0..chunk_len {
+                    vals_buf[i] = out[id_chunk[i]];
+                }
+                self.apply_level_chunk(
+                    level,
+                    n,
+                    keys,
+                    &mut vals_buf[..chunk_len],
+                    partners,
+                    blocks,
+                );
+                for i in 0..chunk_len {
+                    out[id_chunk[i]] = vals_buf[i];
+                }
+                offset += chunk_len;
+            }
+            active.retain(|&idx| out[idx] < half);
+        }
+    }
+
+    /// Evaluates [`SwapOrNotSr::forward`] for every input in `xs`, writing the
+    /// outputs into `out` (reusing its allocation).
+    ///
+    /// # Panics
+    /// Panics if any `x` in `xs` is not below `self.domain`.
+    pub fn forward_batch_into(&self, xs: &[u64], out: &mut Vec<u64>) {
+        out.clear();
+        if xs.is_empty() {
+            return;
+        }
+        out.reserve(xs.len());
+        for &x in xs {
+            assert!(x < self.domain, "x must be < domain");
+            out.push(x);
+        }
+
+        let mut active: Vec<usize> = Vec::new();
+        let mut keys: Vec<u64> = Vec::new();
+        let mut partners: [u64; 64] = [0u64; 64];
+        let mut blocks: [Block; 64] = [Block::default(); 64];
+        let mut vals_buf: [u64; 64] = [0u64; 64];
+        let mut n: u64 = self.domain;
+
+        for level in 0..self.max_levels {
+            if n <= 1 {
+                break;
+            }
+            if level > 0 && active.is_empty() {
+                break;
+            }
+            let t: usize = sr_t_rounds_with_params(n, self.num_stages, self.security_bits);
+            keys.resize(t, 0);
+            let mut k_start: usize = 0;
+            while k_start < t {
+                let len: usize = (t - k_start).min(SR_KEY_BATCH);
+                sr_round_keys_batch(
+                    &self.cipher,
+                    level,
+                    k_start,
+                    n,
+                    &mut keys[k_start..k_start + len],
+                );
+                k_start += len;
+            }
+
+            self.run_level_batch(
+                level,
+                n,
+                &keys,
+                out,
+                &mut active,
+                &mut partners,
+                &mut blocks,
+                &mut vals_buf,
+            );
+            n /= 2;
+        }
+    }
+
+    /// Evaluates `forward` for every `x` in `xs` using round keys precomputed
+    /// by [`SrForwardKeys::prepare`] for this `SwapOrNotSr`.
+    pub(crate) fn forward_batch_with_keys(
+        &self,
+        xs: &[u64],
+        cache: &mut SrForwardKeys,
+        out: &mut Vec<u64>,
+    ) {
+        out.clear();
+        if xs.is_empty() {
+            return;
+        }
+        out.reserve(xs.len());
+        for &x in xs {
+            assert!(x < self.domain, "x must be < domain");
+            out.push(x);
+        }
+
+        let mut partners: [u64; 64] = [0u64; 64];
+        let mut blocks: [Block; 64] = [Block::default(); 64];
+        let mut vals_buf: [u64; 64] = [0u64; 64];
+
+        for level in 0..cache.num_levels {
+            if level > 0 && cache.active.is_empty() {
+                break;
+            }
+            let (k_lo, k_hi, n) = cache.levels[level];
+            self.run_level_batch(
+                level,
+                n,
+                &cache.keys[k_lo..k_hi],
+                out,
+                &mut cache.active,
+                &mut partners,
+                &mut blocks,
+                &mut vals_buf,
+            );
+        }
     }
 
     pub fn inverse(&self, y: u64) -> u64 {
@@ -786,6 +1058,18 @@ impl Iprf {
         self.prp.inverse_range(balls)
     }
 
+    /// Returns the input domain size `n` of this iPRF.
+    #[inline]
+    pub fn domain(&self) -> u64 {
+        self.domain
+    }
+
+    /// Returns the output range size `m` of this iPRF.
+    #[inline]
+    pub fn range(&self) -> u64 {
+        self.range
+    }
+
     /// Computes all bin boundaries of the PMNS tree once.
     ///
     /// Use the table to invert many outputs of this instance, as HintInit does
@@ -964,6 +1248,59 @@ impl IprfTable<'_> {
         }
         let balls: Range<u64> = self.starts[y as usize]..self.starts[y as usize + 1];
         self.iprf.prp.inverse_range(balls)
+    }
+
+    /// Evaluates [`Iprf::forward`] for every input in `xs`, using the
+    /// precomputed PMNS bin boundaries and batched forward PRP evaluation.
+    ///
+    /// Element `i` of the result equals `iprf.forward(xs[i])`.
+    ///
+    /// # Panics
+    /// Panics if any `x` in `xs` is not below the iPRF's domain.
+    pub fn forward_batch(&self, xs: &[u64]) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::with_capacity(xs.len());
+        self.forward_batch_into(xs, &mut out);
+        out
+    }
+
+    /// Evaluates [`Iprf::forward`] for every input in `xs`, writing the bin
+    /// indices into `out` (reusing its allocation).
+    ///
+    /// # Panics
+    /// Panics if any `x` in `xs` is not below the iPRF's domain.
+    pub fn forward_batch_into(&self, xs: &[u64], out: &mut Vec<u64>) {
+        self.iprf.prp.forward_batch_into(xs, out);
+        self.map_balls_to_bins(out);
+    }
+
+    /// Precomputes the underlying Swap-or-Not round keys into `cache` once per
+    /// block so repeated bounded [`Self::forward_batch_with_keys`] calls reuse them.
+    pub(crate) fn prepare_forward_keys(&self, cache: &mut SrForwardKeys) {
+        cache.prepare(&self.iprf.prp);
+    }
+
+    /// Evaluates [`Iprf::forward`] for every input in `xs` using `cache` prepared
+    /// by [`Self::prepare_forward_keys`].
+    pub(crate) fn forward_batch_with_keys(
+        &self,
+        xs: &[u64],
+        cache: &mut SrForwardKeys,
+        out: &mut Vec<u64>,
+    ) {
+        self.iprf.prp.forward_batch_with_keys(xs, cache, out);
+        self.map_balls_to_bins(out);
+    }
+
+    fn map_balls_to_bins(&self, out: &mut [u64]) {
+        if self.iprf.range == 1 {
+            out.fill(0);
+            return;
+        }
+        for slot in out.iter_mut() {
+            let ball: u64 = *slot;
+            let bin: usize = self.starts.partition_point(|&s| s <= ball) - 1;
+            *slot = bin as u64;
+        }
     }
 }
 
@@ -1742,15 +2079,17 @@ mod tests {
 
     #[test]
     fn test_sr_round_keys_batch_matches_scalar_sr_round_key() {
-        let cipher: Aes128 = Aes128::new(&GenericArray::from([0xA5u8; 16]));
+        let key: [u8; 16] = [0xA5u8; 16];
+        let fast_cipher: FastAes128 = FastAes128::new(&key);
+        let ref_cipher: Aes128 = Aes128::new(&GenericArray::from(key));
         for n in [2u64, 3, 100, u64::MAX] {
             for level in [0usize, 1, 5] {
                 for first_round in [0usize, 1, 15, 16, 17] {
                     for len in [1usize, 7, 15, SR_KEY_BATCH] {
                         let mut batch = vec![0u64; len];
-                        sr_round_keys_batch(&cipher, level, first_round, n, &mut batch);
+                        sr_round_keys_batch(&fast_cipher, level, first_round, n, &mut batch);
                         let scalar: Vec<u64> = (first_round..first_round + len)
-                            .map(|r| sr_round_key(&cipher, level, r, n))
+                            .map(|r| sr_round_key(&ref_cipher, level, r, n))
                             .collect();
                         assert_eq!(
                             batch, scalar,
@@ -1809,6 +2148,40 @@ mod tests {
                 let scalar: Vec<u64> = iprfs.iter().map(|f| f.forward(x)).collect();
                 assert_eq!(batch, scalar, "cached_levels={cached_levels} x={x}");
             }
+        }
+    }
+
+    #[test]
+    fn test_sr_forward_batch_matches_forward_across_sizes_and_boundaries() {
+        let key: PrfKey128 = [0x3Cu8; 16];
+        for domain in [1u64, 2, 7, 16, 65, 257] {
+            let prp: SwapOrNotSr = SwapOrNotSr::with_security(key, domain, 16);
+            assert!(prp.forward_batch(&[]).is_empty());
+
+            // Full domain in reverse order (exercises stage boundaries and chunk boundaries).
+            let xs: Vec<u64> = (0..domain).rev().collect();
+            let batch: Vec<u64> = prp.forward_batch(&xs);
+            let scalar: Vec<u64> = xs.iter().map(|&x| prp.forward(x)).collect();
+            assert_eq!(batch, scalar, "full reverse domain={domain}");
+
+            // Duplicates and odd chunk lengths around CHUNK = 64.
+            let sample: Vec<u64> = (0..131u64).map(|i| (i * 17) % domain).collect();
+            let batch_sample: Vec<u64> = prp.forward_batch(&sample);
+            let scalar_sample: Vec<u64> = sample.iter().map(|&x| prp.forward(x)).collect();
+            assert_eq!(batch_sample, scalar_sample, "sample domain={domain}");
+        }
+    }
+
+    #[test]
+    fn test_iprf_table_forward_batch_matches_forward_including_empty_bins() {
+        let key: PrfKey128 = [0x5Au8; 16];
+        for (domain, range) in [(1u64, 1u64), (10, 1), (12, 64), (64, 64), (300, 16)] {
+            let iprf: Iprf = Iprf::new(key, domain, range);
+            let table: IprfTable<'_> = iprf.table();
+            let xs: Vec<u64> = (0..domain).collect();
+            let batch: Vec<u64> = table.forward_batch(&xs);
+            let scalar: Vec<u64> = xs.iter().map(|&x| iprf.forward(x)).collect();
+            assert_eq!(batch, scalar, "domain={domain} range={range}");
         }
     }
 }

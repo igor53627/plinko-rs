@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::hints::{HintGeometry, HintSet};
-use crate::iprf::{Iprf, IprfTable};
+use crate::iprf::{Iprf, IprfTable, SrForwardKeys};
 use crate::subsets::{backup_subset_size, regular_subset_size, SubsetPrf, INVALID_CUTOFF};
 
 #[cfg(feature = "tee")]
@@ -32,6 +32,7 @@ mod tests;
 pub use tee::{fill_parities_ct, hint_cutoffs_ct};
 
 /// Entries between two progress reports of one worker.
+#[cfg(feature = "tee")]
 const PROGRESS_STEP: usize = 1024;
 
 /// Return type of [`hint_cutoffs`]: `(regular_cutoffs, backup_cutoffs)`.
@@ -235,6 +236,7 @@ fn words_per_record(record_size: usize) -> usize {
 }
 
 /// Writes `entry` to `words` in little-endian order; see [`SharedParities`].
+#[cfg(any(feature = "tee", test))]
 fn fill_entry_words(entry: &[u8], words: &mut [u64]) {
     debug_assert_eq!(words.len(), words_per_record(entry.len()));
     for (word, bytes) in words.iter_mut().zip(entry.chunks(8)) {
@@ -272,10 +274,28 @@ impl SharedParities {
         &self.words[index * self.words_per_parity..(index + 1) * self.words_per_parity]
     }
 
+    #[cfg(test)]
     fn xor(&self, index: usize, entry: &[u64]) {
         debug_assert_eq!(entry.len(), self.words_per_parity);
         for (word, &value) in self.slot(index).iter().zip(entry) {
             word.fetch_xor(value, Ordering::Relaxed);
+        }
+    }
+
+    fn xor_record_bytes(&self, index: usize, record: &[u8]) {
+        let slot: &[AtomicU64] = self.slot(index);
+        let full: usize = record.len() / 8;
+        for (word, chunk) in slot[..full].iter().zip(record[..full * 8].chunks_exact(8)) {
+            word.fetch_xor(
+                u64::from_le_bytes(chunk.try_into().expect("8-byte chunk")),
+                Ordering::Relaxed,
+            );
+        }
+        let rem: usize = record.len() % 8;
+        if rem > 0 {
+            let mut tail: [u8; 8] = [0u8; 8];
+            tail[..rem].copy_from_slice(&record[full * 8..]);
+            slot[full].fetch_xor(u64::from_le_bytes(tail), Ordering::Relaxed);
         }
     }
 
@@ -335,6 +355,7 @@ impl Accumulators {
 ///
 /// The workers take the blocks from a shared counter. `report(n)` tells that
 /// `n` more entries are done; `progress_callback` then receives the total.
+#[cfg(feature = "tee")]
 fn for_each_block<P, B>(num_blocks: usize, threads: usize, progress_callback: P, process_block: B)
 where
     P: Fn(usize) + Sync,
@@ -371,6 +392,144 @@ where
     });
 }
 
+/// Maximum active hints buffered per worker batch in `fill_parities`.
+///
+/// Caps per-worker scratch memory to ~128 KiB regardless of total hint count,
+/// while keeping batches large enough that SwapOrNotSr round-key overhead is
+/// below 0.05%.
+const FORWARD_HINT_BATCH: usize = 4096;
+
+/// Reusable scratch buffers for forward-filtered per-block hint accumulation.
+struct BlockScratch {
+    select_vals: [u32; 256],
+    active_hints: Vec<u64>,
+    backup_in_flags: Vec<bool>,
+    offsets: Vec<u64>,
+    sr_keys: SrForwardKeys,
+}
+
+impl BlockScratch {
+    fn new() -> Self {
+        Self {
+            select_vals: [0u32; 256],
+            active_hints: Vec::with_capacity(FORWARD_HINT_BATCH),
+            backup_in_flags: Vec::with_capacity(FORWARD_HINT_BATCH),
+            offsets: Vec::with_capacity(FORWARD_HINT_BATCH),
+            sr_keys: SrForwardKeys::new(),
+        }
+    }
+
+    /// Streams active hints of `block` in bounded batches of at most
+    /// [`FORWARD_HINT_BATCH`], evaluating their offsets via `table` and
+    /// invoking `on_reg(j, offset)` / `on_bak(b, in_subset, offset)`.
+    #[allow(clippy::too_many_arguments)]
+    fn for_each_active_offset(
+        &mut self,
+        layout: &Layout,
+        regular_cutoffs: &[u32],
+        backup_cutoffs: &[u32],
+        subset_prf: &SubsetPrf,
+        iprf: &Iprf,
+        block: usize,
+        mut on_reg: impl FnMut(usize, usize),
+        mut on_bak: impl FnMut(usize, bool, usize),
+    ) {
+        let table: IprfTable<'_> = iprf.table();
+        table.prepare_forward_keys(&mut self.sr_keys);
+        let domain: usize = usize::try_from(iprf.domain()).unwrap_or(usize::MAX);
+        let reg_limit: usize = layout.num_regular.min(domain);
+        let bak_limit: usize = layout
+            .num_backup
+            .min(domain.saturating_sub(layout.num_regular));
+
+        self.active_hints.clear();
+        let mut start: usize = 0;
+        while start < reg_limit {
+            let rem_batch: usize = FORWARD_HINT_BATCH - self.active_hints.len();
+            let chunk_len: usize = self.select_vals.len().min(reg_limit - start).min(rem_batch);
+            subset_prf.select_batch_for_block(
+                start as u64,
+                block,
+                &mut self.select_vals[..chunk_len],
+            );
+            for i in 0..chunk_len {
+                let j: usize = start + i;
+                let cutoff: u32 = regular_cutoffs[j];
+                if cutoff != INVALID_CUTOFF && self.select_vals[i] < cutoff {
+                    self.active_hints.push(j as u64);
+                }
+            }
+            start += chunk_len;
+
+            if (self.active_hints.len() == FORWARD_HINT_BATCH || start == reg_limit)
+                && !self.active_hints.is_empty()
+            {
+                debug_assert!(self.active_hints.len() <= FORWARD_HINT_BATCH);
+                table.forward_batch_with_keys(
+                    &self.active_hints,
+                    &mut self.sr_keys,
+                    &mut self.offsets,
+                );
+                for (&hint_id, &off) in self.active_hints.iter().zip(self.offsets.iter()) {
+                    on_reg(hint_id as usize, off as usize);
+                }
+                self.active_hints.clear();
+            }
+        }
+
+        self.active_hints.clear();
+        self.backup_in_flags.clear();
+        let mut b_start: usize = 0;
+        while b_start < bak_limit {
+            let rem_batch: usize = FORWARD_HINT_BATCH - self.active_hints.len();
+            let chunk_len: usize = self
+                .select_vals
+                .len()
+                .min(bak_limit - b_start)
+                .min(rem_batch);
+            let hint_base: u64 = (layout.num_regular + b_start) as u64;
+            subset_prf.select_batch_for_block(hint_base, block, &mut self.select_vals[..chunk_len]);
+            for i in 0..chunk_len {
+                let b: usize = b_start + i;
+                let cutoff: u32 = backup_cutoffs[b];
+                if cutoff == INVALID_CUTOFF {
+                    continue;
+                }
+                self.active_hints.push(hint_base + i as u64);
+                self.backup_in_flags.push(self.select_vals[i] < cutoff);
+            }
+            b_start += chunk_len;
+
+            if (self.active_hints.len() == FORWARD_HINT_BATCH || b_start == bak_limit)
+                && !self.active_hints.is_empty()
+            {
+                debug_assert!(self.active_hints.len() <= FORWARD_HINT_BATCH);
+                debug_assert_eq!(self.active_hints.len(), self.backup_in_flags.len());
+                table.forward_batch_with_keys(
+                    &self.active_hints,
+                    &mut self.sr_keys,
+                    &mut self.offsets,
+                );
+                for ((&hint_id, &in_sub), &off) in self
+                    .active_hints
+                    .iter()
+                    .zip(self.backup_in_flags.iter())
+                    .zip(self.offsets.iter())
+                {
+                    on_bak(hint_id as usize - layout.num_regular, in_sub, off as usize);
+                }
+                self.active_hints.clear();
+                self.backup_in_flags.clear();
+            }
+        }
+    }
+}
+
+#[inline]
+fn xor_bytes_in_place(dst: &mut [u8], src: &[u8]) {
+    crate::xor_fast::xor_bytes_in_place(dst, src);
+}
+
 /// Computes the parities of `hints` from `database` (the streaming phase).
 ///
 /// `hints` holds the geometry and the cutoffs; the function overwrites its
@@ -385,9 +544,10 @@ where
 ///
 /// `threads` workers process the blocks; 0 counts as 1, and more workers than
 /// blocks are not started. The parities are equal for every thread count.
-/// Until the function returns, the accumulators of the workers take the
-/// record size, rounded up to 8 bytes, per regular hint and two times that
-/// per backup hint, in addition to `hints`.
+/// When running with more than one worker, shared atomic accumulators take
+/// the record size, rounded up to 8 bytes, per regular hint and two times
+/// that per backup hint, in addition to `hints`. Single-worker runs XOR
+/// directly into `hints` without extra parity buffers.
 ///
 /// `progress_callback` receives the number of entries that are done; calls
 /// from different workers can arrive out of order.
@@ -406,57 +566,178 @@ pub fn fill_parities(
     progress_callback: impl Fn(usize) + Sync,
 ) {
     let layout: Layout = Layout::new(hints, database, block_iprfs.len());
-    let accumulators: Accumulators = Accumulators::new(&layout);
-    let regular_cutoffs: &[u32] = hints.regular_cutoffs();
-    let backup_cutoffs: &[u32] = hints.backup_cutoffs();
+    let workers: usize = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        threads.clamp(1, layout.num_blocks.max(1))
+    };
 
-    for_each_block(
-        layout.num_blocks,
-        threads,
-        progress_callback,
-        |block, report| {
-            let table: IprfTable<'_> = block_iprfs[block].table();
-            let mut entry: Vec<u64> = vec![0u64; words_per_record(layout.record_size)];
-            let mut unreported: usize = 0;
+    if workers == 1 {
+        let (regular_cutoffs, backup_cutoffs, regular_parities, backup_parities) =
+            hints.clear_and_split_parities_mut();
+        let r: usize = layout.record_size;
+        let mut scratch: BlockScratch = BlockScratch::new();
+        let mut done: usize = 0;
 
-            for offset in 0..layout.block_size {
-                let i: usize = block * layout.block_size + offset;
-                let preimages: Vec<u64> = if i < layout.num_entries {
-                    fill_entry_words(record_at(database, layout.record_size, i), &mut entry);
-                    table.inverse(offset as u64)
-                } else {
-                    Vec::new()
-                };
+        for (block, iprf) in block_iprfs.iter().enumerate().take(layout.num_blocks) {
+            let base_entry: usize = block * layout.block_size;
+            let valid_offsets: usize = layout
+                .num_entries
+                .saturating_sub(base_entry)
+                .min(layout.block_size);
 
-                for hint_id in preimages {
-                    let j = hint_id as usize;
-                    if j < layout.num_regular {
-                        if subset_prf.contains(hint_id, block, regular_cutoffs[j]) {
-                            accumulators.regular.xor(j, &entry);
-                        }
-                    } else if j - layout.num_regular < layout.num_backup {
-                        let b: usize = j - layout.num_regular;
-                        let cutoff: u32 = backup_cutoffs[b];
-                        if cutoff == INVALID_CUTOFF {
-                            continue;
-                        }
-                        if subset_prf.contains(hint_id, block, cutoff) {
-                            accumulators.backup_in.xor(b, &entry);
-                        } else {
-                            accumulators.backup_out.xor(b, &entry);
+            if valid_offsets == 0 {
+                done += layout.block_size;
+                progress_callback(done);
+                continue;
+            }
+
+            if valid_offsets * 2 < layout.block_size {
+                let table: IprfTable<'_> = iprf.table();
+                for offset in 0..valid_offsets {
+                    let rec: &[u8] = record_at(database, r, base_entry + offset);
+                    for hint_id in table.inverse(offset as u64) {
+                        let j: usize = hint_id as usize;
+                        if j < layout.num_regular {
+                            if subset_prf.contains(hint_id, block, regular_cutoffs[j]) {
+                                xor_bytes_in_place(&mut regular_parities[j * r..(j + 1) * r], rec);
+                            }
+                        } else if j - layout.num_regular < layout.num_backup {
+                            let b: usize = j - layout.num_regular;
+                            let cutoff: u32 = backup_cutoffs[b];
+                            if cutoff == INVALID_CUTOFF {
+                                continue;
+                            }
+                            let dst: &mut [u8] = if subset_prf.contains(hint_id, block, cutoff) {
+                                &mut backup_parities[2 * b * r..(2 * b + 1) * r]
+                            } else {
+                                &mut backup_parities[(2 * b + 1) * r..(2 * b + 2) * r]
+                            };
+                            xor_bytes_in_place(dst, rec);
                         }
                     }
                 }
-
-                unreported += 1;
-                if unreported == PROGRESS_STEP {
-                    report(unreported);
-                    unreported = 0;
-                }
+            } else {
+                scratch.for_each_active_offset(
+                    &layout,
+                    regular_cutoffs,
+                    backup_cutoffs,
+                    subset_prf,
+                    iprf,
+                    block,
+                    |j, off| {
+                        if off < valid_offsets {
+                            let rec: &[u8] = record_at(database, r, base_entry + off);
+                            xor_bytes_in_place(&mut regular_parities[j * r..(j + 1) * r], rec);
+                        }
+                    },
+                    |b, in_sub, off| {
+                        if off < valid_offsets {
+                            let rec: &[u8] = record_at(database, r, base_entry + off);
+                            let dst: &mut [u8] = if in_sub {
+                                &mut backup_parities[2 * b * r..(2 * b + 1) * r]
+                            } else {
+                                &mut backup_parities[(2 * b + 1) * r..(2 * b + 2) * r]
+                            };
+                            xor_bytes_in_place(dst, rec);
+                        }
+                    },
+                );
             }
-            report(unreported);
-        },
-    );
+
+            done += layout.block_size;
+            progress_callback(done);
+        }
+        return;
+    }
+
+    let accumulators: Accumulators = Accumulators::new(&layout);
+    let regular_cutoffs: &[u32] = hints.regular_cutoffs();
+    let backup_cutoffs: &[u32] = hints.backup_cutoffs();
+    let r: usize = layout.record_size;
+
+    let done = AtomicUsize::new(0);
+    let next_block = AtomicUsize::new(0);
+    let report = |entries: usize| {
+        progress_callback(done.fetch_add(entries, Ordering::Relaxed) + entries);
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut scratch: BlockScratch = BlockScratch::new();
+                loop {
+                    let block: usize = next_block.fetch_add(1, Ordering::Relaxed);
+                    if block >= layout.num_blocks {
+                        break;
+                    }
+                    let base_entry: usize = block * layout.block_size;
+                    let valid_offsets: usize = layout
+                        .num_entries
+                        .saturating_sub(base_entry)
+                        .min(layout.block_size);
+
+                    if valid_offsets == 0 {
+                        report(layout.block_size);
+                        continue;
+                    }
+
+                    if valid_offsets * 2 < layout.block_size {
+                        let table: IprfTable<'_> = block_iprfs[block].table();
+                        for offset in 0..valid_offsets {
+                            let rec: &[u8] = record_at(database, r, base_entry + offset);
+                            for hint_id in table.inverse(offset as u64) {
+                                let j: usize = hint_id as usize;
+                                if j < layout.num_regular {
+                                    if subset_prf.contains(hint_id, block, regular_cutoffs[j]) {
+                                        accumulators.regular.xor_record_bytes(j, rec);
+                                    }
+                                } else if j - layout.num_regular < layout.num_backup {
+                                    let b: usize = j - layout.num_regular;
+                                    let cutoff: u32 = backup_cutoffs[b];
+                                    if cutoff == INVALID_CUTOFF {
+                                        continue;
+                                    }
+                                    if subset_prf.contains(hint_id, block, cutoff) {
+                                        accumulators.backup_in.xor_record_bytes(b, rec);
+                                    } else {
+                                        accumulators.backup_out.xor_record_bytes(b, rec);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        scratch.for_each_active_offset(
+                            &layout,
+                            regular_cutoffs,
+                            backup_cutoffs,
+                            subset_prf,
+                            &block_iprfs[block],
+                            block,
+                            |j, off| {
+                                if off < valid_offsets {
+                                    let rec: &[u8] = record_at(database, r, base_entry + off);
+                                    accumulators.regular.xor_record_bytes(j, rec);
+                                }
+                            },
+                            |b, in_sub, off| {
+                                if off < valid_offsets {
+                                    let rec: &[u8] = record_at(database, r, base_entry + off);
+                                    if in_sub {
+                                        accumulators.backup_in.xor_record_bytes(b, rec);
+                                    } else {
+                                        accumulators.backup_out.xor_record_bytes(b, rec);
+                                    }
+                                }
+                            },
+                        );
+                    }
+
+                    report(layout.block_size);
+                }
+            });
+        }
+    });
 
     accumulators.store(hints);
 }

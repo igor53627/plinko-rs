@@ -28,16 +28,17 @@
 //! The key is client-secret: the server must not learn which blocks a hint
 //! contains.
 
-use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
-use aes::Aes128;
+use aes::cipher::generic_array::GenericArray;
 use sha2::{Digest, Sha256};
+
+use crate::aes_fast::FastAes128;
 
 /// Cutoff of a hint that has no valid subset. No block is below this cutoff.
 pub const INVALID_CUTOFF: u32 = 0;
 
 const SELECT_KEY_LABEL: &[u8] = b"plinko_select";
 const VALUES_PER_AES_BLOCK: usize = 4;
-const BATCH_AES_BLOCKS: usize = 8;
+const BATCH_AES_BLOCKS: usize = 32;
 
 /// Number of blocks in the subset of a regular hint: `c/2 + 1`.
 #[inline]
@@ -176,7 +177,7 @@ pub fn find_cutoff_ct(values: &[u32], select_count: usize) -> u32 {
 /// ```
 #[derive(Clone)]
 pub struct SubsetPrf {
-    cipher: Aes128,
+    cipher: FastAes128,
 }
 
 impl SubsetPrf {
@@ -186,8 +187,9 @@ impl SubsetPrf {
         hasher.update(master_seed);
         hasher.update(SELECT_KEY_LABEL);
         let hash = hasher.finalize();
+        let key: [u8; 16] = hash[0..16].try_into().expect("16-byte AES-128 key");
         Self {
-            cipher: Aes128::new(GenericArray::from_slice(&hash[0..16])),
+            cipher: FastAes128::new(&key),
         }
     }
 
@@ -207,6 +209,31 @@ impl SubsetPrf {
     #[inline]
     pub fn contains(&self, hint_id: u64, block: usize, cutoff: u32) -> bool {
         self.select(hint_id, block) < cutoff
+    }
+
+    /// Writes the select values of `block` for consecutive hint IDs
+    /// `start_hint_id..start_hint_id + out.len()` into `out`, using batched AES
+    /// encryption.
+    ///
+    /// Element `i` of `out` equals `self.select(start_hint_id + i as u64, block)`.
+    pub fn select_batch_for_block(&self, start_hint_id: u64, block: usize, out: &mut [u32]) {
+        let group: usize = block / VALUES_PER_AES_BLOCK;
+        let word_idx: usize = block % VALUES_PER_AES_BLOCK;
+        let mut batch = [GenericArray::from([0u8; 16]); BATCH_AES_BLOCKS];
+
+        let mut offset: usize = 0;
+        while offset < out.len() {
+            let len: usize = BATCH_AES_BLOCKS.min(out.len() - offset);
+            for (i, aes_block) in batch.iter_mut().enumerate().take(len) {
+                *aes_block =
+                    GenericArray::from(aes_input(start_hint_id + (offset + i) as u64, group));
+            }
+            self.cipher.encrypt_blocks(&mut batch[..len]);
+            for (i, aes_block) in batch.iter().enumerate().take(len) {
+                out[offset + i] = word_of(aes_block.as_slice(), word_idx);
+            }
+            offset += len;
+        }
     }
 
     /// Writes the select values of blocks `0..num_blocks` for hint `hint_id` into `values`.
@@ -513,6 +540,22 @@ mod tests {
                         "num_blocks {num_blocks}, subset_size {subset_size}, hint {hint_id}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn select_batch_for_block_matches_scalar_select() {
+        let prf: SubsetPrf = SubsetPrf::new(&[0x42u8; 32]);
+        for block in [0usize, 1, 3, 4, 7, 19] {
+            for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 65] {
+                let start: u64 = 13;
+                let mut batch: Vec<u32> = vec![0u32; len];
+                prf.select_batch_for_block(start, block, &mut batch);
+                let scalar: Vec<u32> = (0..len)
+                    .map(|i| prf.select(start + i as u64, block))
+                    .collect();
+                assert_eq!(batch, scalar, "block={block} len={len}");
             }
         }
     }

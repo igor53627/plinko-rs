@@ -429,6 +429,21 @@ impl HintSet {
         &mut self.backup_parities[(2 * b + 1) * size..(2 * b + 2) * size]
     }
 
+    /// Zeros all regular and backup parities and returns immutable cutoff
+    /// slices together with mutable raw parity byte buffers.
+    pub(crate) fn clear_and_split_parities_mut(
+        &mut self,
+    ) -> (&[u32], &[u32], &mut [u8], &mut [u8]) {
+        self.regular_parities.fill(0);
+        self.backup_parities.fill(0);
+        (
+            &self.regular_cutoffs,
+            &self.backup_cutoffs,
+            &mut self.regular_parities,
+            &mut self.backup_parities,
+        )
+    }
+
     /// Size of the serialized hint set in bytes.
     pub fn serialized_len(&self) -> u64 {
         let size: u64 = self.record_size() as u64;
