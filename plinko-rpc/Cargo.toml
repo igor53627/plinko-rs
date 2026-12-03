@@ -2,7 +2,7 @@
 
 [package]
 name = "plinko-rpc"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Chain-agnostic HTTP and RFC 9458 OHTTP transport for Plinko Verifiable PIR"
 license = "MIT"
