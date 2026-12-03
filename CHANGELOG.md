@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+Subtree-Cut Verifiable PIR (`plinko::subtree`, `TASK-39`), chain-agnostic HTTP + RFC 9458
+OHTTP transport (`plinko-rpc/`, `TASK-40`, `TASK-41`, TigerStyle + VOPR simulation), and
+runtime-dispatched hardware SIMD `HintInit`, server `answer`, `UpdateHint`, and Keccak-256
+SMT folding across x86-64 (`AVX-512`+`VAES`, `AVX2`, `AES-NI`) and AArch64 (`ARMv8-AES`,
+`NEON`, `sha3`) with clean `wasm32-unknown-unknown` fallback (Issue #27, PR #28).
+
+Not in this release:
+
+- Formal verification or constant-time mode for `plinko::multilevel`, `plinko::keyword`,
+  `plinko::subtree`, or `plinko-rpc`.
+- Plinko hints from the GPU path: it stays a synthetic throughput benchmark (`TASK-21`).
+- Publication to crates.io (deferred pending repository migration).
+
 ### Added
 - `plinko-rpc` TigerStyle profile and VOPR simulation suite (`TASK-41`, Issue #25): enforced `<= 70`-line production functions via `plinko-rpc/clippy.toml` and CI `-D clippy::too_many_lines` gate, added internal state-transition and encode/decode length `debug_assert!` invariants, documented resource limits in `docs/plinko_rpc_tigerstyle.md`, and added `plinko-rpc/tests/vopr_sim.rs` (seeded `PLINKO_VOPR_SEED` Swarm simulation with paired KV oracle and fault injection, exact `limit - 1`/`limit`/`limit + 1` negative-space boundary suite, and wire/BHTTP truncation + mutation fuzzing).
 - `plinko::subtree::wire` and `plinko-rpc/` (`TASK-40`, `decision-3`): versioned sans-I/O binary wire codecs (`WIRE_VERSION = 1`, zero-import `wasm32-unknown-unknown` compatible) and excluded standalone `plinko-rpc/` workspace crate providing chain-agnostic HTTP + pure-Rust RFC 9458 OHTTP (`ohttp` + `bhttp`) transport (`GET /pir/v1/manifest`, copy-on-write paged immutable `/snapshots/{state_epoch}`, `/deltas/{from}..{to}` with `410 Gone` eviction, zero-copy XOR-undo recent-epoch query window on `/query`, `/ohttp-keys`, `/ohttp`), out-of-band `TrustedStateAnchor`/`TrustedMirrorAnchor` verification, strict non-retry / non-re-`HintInit` on `ClientPoisoned`, native HTTP+OHTTP E2E tests, zero-import WASM wire smoke coverage, and `docs/plinko_rpc.md`.
